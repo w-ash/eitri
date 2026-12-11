@@ -127,6 +127,43 @@ Profile `filament/Bambu PLA Pure @BBL X2D 0.4 nozzle.json` (setting_id GFSA19_34
     failed cache insert (`GeometryEvaluator.cc:359-360`). `tools/openscad` lets that one line pass,
     so a large plate builds and checks; it costs build time, not correctness
     (research, 2026-11-04).
+- Top surfaces: "Top surface pattern" (`top_surface_pattern`) offers Concentric, Rectilinear,
+  Monotonic, Monotonic line, Global monotonic line, Aligned Rectilinear, Hilbert Curve,
+  Archimedean Chords and Octagram Spiral (`strings` on Bambu Studio 02.09.02.62). The X2D presets
+  use `monotonicline` on top and `monotonic` on the bottom (`tools/bambu-profile`).
+  - The three monotonic patterns, sliced on an 80 × 60 × 4 mm test plate with ten 6 mm holes
+    (G-code, 2026-12-09):
+
+    | Pattern (`value`) | Top layer | Retractions on it | Plate time |
+    |---|---|---|---|
+    | Monotonic (`monotonic`) | lines joined into zig-zags | 17 | 24m 8s |
+    | Monotonic line (`monotonicline`) | separate lines, each joined to the next by a travel; the area between holes fills as its own region | 3 | 23m 56s |
+    | Global monotonic line (`globalmonotonicline`) | separate lines; each scan line prints on both sides of a hole before the next, so the whole surface fills as one front | 135 | 24m 23s |
+
+  - Global monotonic line came in 2.8.4 to fix "turnback artifacts" (commit fa1955438f). In the
+    code it is Monotonic line with one change: "Sweep columns strictly from left to right. Within
+    one column, visit all disconnected segments from one side to the other"
+    (`FillRectilinear.cpp`). It sweeps one island at a time, so it doesn't order lines across
+    separate islands or objects (`Fill.cpp`, read). Bambu's wiki and release notes don't describe
+    it. One user's report of uneven gloss where holes broke up the top lines was closed after they
+    found it fixed by this pattern
+    ([#12488](https://github.com/bambulab/BambuStudio/issues/12488)). No other maker tests were
+    found.
+  - Use `globalmonotonicline` for a visible top face that holes, slots or bosses split into strips.
+    It cost 27 s (2%) on the test plate, all of it from hops over holes. On the unbroken top of a
+    bar on the same plate it made the same moves as `monotonicline`. It changes only the order of
+    the top lines, not their spacing or width (`FillRectilinear.cpp`), so strength is unchanged
+    (inference). Keep the preset's `monotonicline` on a plain face, a hidden one, or an ironed one.
+    Ironing runs its own `ironing_pattern`, zig-zag by default (`Fill.cpp`), over the top, and
+    added 16 minutes to the test plate with either pattern (`ironing_type` top: 40m 20s and
+    40m 48s).
+  - `bottom_surface_pattern`, `internal_solid_infill_pattern` and `sub_top_surface_pattern` offer
+    the same list (`PrintConfig.cpp`). A bottom set to `globalmonotonicline` took effect through
+    `just slice`: its first layer went from 13 to 138 retractions. Leave the bottom at `monotonic`:
+    it lies on the textured plate, which sets its finish (inference).
+  - `sub_top_surface_pattern` ("Sub-top surface pattern", default `monotonic`, added in 2.8.3) sets
+    the solid layer under a top face, whose lines "can print through and mark the top" (its
+    tooltip).
 - Arc fitting: keep `enable_arc_fitting` 0 on the X2D. Its firmware (01.01.00.00 and later) does
   its own curve planning, and Bambu Studio 2.9.1 sets arc fitting 0 for printers with it (Bambu
   Studio commit d225c9a1df; X2D firmware release history on the Bambu wiki).

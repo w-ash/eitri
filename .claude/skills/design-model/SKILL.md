@@ -40,6 +40,10 @@ description: Designs, changes and verifies a 3D-printable OpenSCAD model in eitr
   - fit test prints against time.
 
   The user's choices go in the brief's Decisions, and the slicer values in `<model>.slice.json`.
+- When holes, slots or bosses split a visible top face, set `"top_surface_pattern":
+  "globalmonotonicline"` in `<model>.slice.json` without asking. It prints the face as one sweep
+  and adds about 2% to the time. Keep the preset's pattern on a plain, hidden or ironed top
+  (`docs/reference/bambu-x2d.md`, Top surfaces).
 - Give a fit test's `.slice.json` the same values as the model it tests: layers, speeds, walls,
   infill and supports. Then it prints to the same size, flexes the same, and its supported faces
   match.
