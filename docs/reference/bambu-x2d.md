@@ -4,7 +4,7 @@ What an agent needs about the Bambu Lab X2D, its accessories and Bambu Studio, w
 
 Sources: the X2D User Manual v1.0, 2026.05 ([PDF](https://csm.bblcdn.com/hub/7c58718aaa2e40edab56efb87419a96a.pdf)), cited "manual §x.y". Bambu Studio 02.09.01.70's bundled profiles (the installed app, `Contents/Info.plist`), cited by path under `/Applications/BambuStudio.app/Contents/Resources/profiles/BBL/`, with values taken from the flattened chain. Bambu Studio's C++ source at tag v02.08.02.61, cited by file and line. "Tested" means a try with Bambu Studio on macOS, usually a command-line slice, cited "(tested <date>)"; with no date, 2026-10-24. Joints and PLA Pure strength are in [joining-printed-parts.md](joining-printed-parts.md).
 
-The user's own printer setup (nozzles, plate, AMS inlet, filaments) and open questions about it belong in `projects/CLAUDE.md`.
+The user's own printer setup (nozzles, plate, AMS inlet) and open questions about it belong in `projects/printer.md`, and their filament in `projects/filament.md`.
 
 ## The X2D for design
 
