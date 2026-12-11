@@ -14,8 +14,8 @@ template are in `docs/reference/project-format.md`.
 
 `projects/` is the user's own git repository, cloned into eitri and ignored by it. Commit project
 work with `git -C projects …`; commit tooling in eitri. `projects/CLAUDE.md` says who the user is
-and where their printer setup is recorded. `examples/peg-fit/` is an example project: run a recipe
-on it with `just projects=examples <recipe>`.
+and where their printer setup and filament are recorded. `examples/peg-fit/` is an example
+project: run a recipe on it with `just projects=examples <recipe>`.
 
 ## Requests and replies
 

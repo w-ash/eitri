@@ -4,7 +4,7 @@ What an agent needs about the Bambu Lab X2D, its accessories and Bambu Studio, w
 
 Sources: the X2D User Manual v1.0, 2026.05 ([PDF](https://csm.bblcdn.com/hub/7c58718aaa2e40edab56efb87419a96a.pdf)), cited "manual §x.y". Bambu Studio 02.09.01.70's bundled profiles (the installed app, `Contents/Info.plist`), cited by path under `/Applications/BambuStudio.app/Contents/Resources/profiles/BBL/`, with values taken from the flattened chain. Bambu Studio's C++ source at tag v02.08.02.61, cited by file and line. "Tested" means a try with Bambu Studio on macOS, usually a command-line slice, cited "(tested <date>)"; with no date, 2026-10-24. Joints and PLA Pure strength are in [joining-printed-parts.md](joining-printed-parts.md).
 
-The user's own printer setup (nozzles, plate, AMS inlet, filaments) and open questions about it belong in `projects/CLAUDE.md`.
+The user's own printer setup (nozzles, plate, AMS inlet) and open questions about it belong in `projects/printer.md`, and their filament in `projects/filament.md`.
 
 ## The X2D for design
 
@@ -112,6 +112,8 @@ Profile `filament/Bambu PLA Pure @BBL X2D 0.4 nozzle.json` (setting_id GFSA19_34
 - Fine finish: `just slice` always starts from "0.24mm Standard @BBL X2D", so a model that needs one copies these keys from "0.12mm High Quality @BBL X2D" into its `.slice.json`, each per-extruder key as the preset's full list: `layer_height` 0.12; `outer_wall_speed`, `inner_wall_speed`, `outer_wall_acceleration` and `default_acceleration`; `bridge_speed` and `bridge_flow`; `sparse_infill_speed`, `internal_solid_infill_speed` and `top_surface_speed`; `bottom_shell_layers` 5; and the support top and bottom Z distances, equal to the layer height (`tools/bambu-profile`). Before that, inner walls ran at about 235 mm/s and 10000 mm/s² (G-code). A fit test sliced at 0.24 mm for a 0.12 mm model ran its outer wall at 136 mm/s instead of 60, and its support gap at 0.2 instead of 0.12 (G-code, tested 2026-10-29). For the preset's other differences, diff the two flattened profiles with jq.
   - Round walls: add a scarf seam, which "in most cases can reduce the visibility of seams" ([Seam wiki](https://wiki.bambulab.com/en/software/bambu-studio/Seam)): `override_filament_scarf_seam_setting` 1 and `seam_slope_type` external. `seam_slope_type` alone changed nothing, since PLA Pure's `filament_scarf_seam_type` is none (tested 2026-10-29). Keep `seam_position` aligned (random leaves zits, Seam wiki) and the inner/outer wall order, which prints overhangs better ([Quality wiki](https://wiki.bambulab.com/en/software/bambu-studio/parameter/quality-advance-settings)). Smoothing outer-wall speed along Z is already on (`z_direction_outwall_speed_continuous` 1).
   - On a 182 mm point the set added 8% to the time, mostly from the scarf seam (tested).
+  - On a smooth twisted pot with no sharp corner (planters-reuleaux, PLA Matte, 2026-12-10), the aligned seam drifted 118°–160° across the faces. The two scarf keys alone left 3 cavity-side loops at z 117. Adding `seam_slope_inner_walls` 0 and `seam_slope_conditional` 0 scarfed every layer, and the seam ran as one line on a lobe face. Cost: about 1 min (G-code).
+- `ensure_vertical_shell_thickness` "partial" skips the step that fills the band a sloped wall sweeps through with solid infill (`combine_holes` in `discover_vertical_shells`, Bambu Studio `src/libslic3r/PrintObject.cpp`). Real top and bottom surfaces are still projected. On a folded pot (planters-miura, 4 walls, 15% grid) it saved 54 g and 56 min; the walls were unchanged at 266 g. The solid band beside the cavity went from 2.1–2.5 mm to 1.64–1.79 mm, which is four wall loops (G-code, 2026-12-10).
   - Round parts that narrow upward: set PLA's `no_slow_down_for_cooling_on_outwalls` ["1"] in the
     filament JSON. Otherwise the 8 s minimum layer time slows the outer wall toward 20 mm/s on the
     small top layers, the speed range where vertical fine artifacts (VFAs) form; the key's tooltip
@@ -127,6 +129,43 @@ Profile `filament/Bambu PLA Pure @BBL X2D 0.4 nozzle.json` (setting_id GFSA19_34
     failed cache insert (`GeometryEvaluator.cc:359-360`). `tools/openscad` lets that one line pass,
     so a large plate builds and checks; it costs build time, not correctness
     (research, 2026-11-04).
+- Top surfaces: "Top surface pattern" (`top_surface_pattern`) offers Concentric, Rectilinear,
+  Monotonic, Monotonic line, Global monotonic line, Aligned Rectilinear, Hilbert Curve,
+  Archimedean Chords and Octagram Spiral (`strings` on Bambu Studio 02.09.02.62). The X2D presets
+  use `monotonicline` on top and `monotonic` on the bottom (`tools/bambu-profile`).
+  - The three monotonic patterns, sliced on an 80 × 60 × 4 mm test plate with ten 6 mm holes
+    (G-code, 2026-12-09):
+
+    | Pattern (`value`) | Top layer | Retractions on it | Plate time |
+    |---|---|---|---|
+    | Monotonic (`monotonic`) | lines joined into zig-zags | 17 | 24m 8s |
+    | Monotonic line (`monotonicline`) | separate lines, each joined to the next by a travel; the area between holes fills as its own region | 3 | 23m 56s |
+    | Global monotonic line (`globalmonotonicline`) | separate lines; each scan line prints on both sides of a hole before the next, so the whole surface fills as one front | 135 | 24m 23s |
+
+  - Global monotonic line came in 2.8.4 to fix "turnback artifacts" (commit fa1955438f). In the
+    code it is Monotonic line with one change: "Sweep columns strictly from left to right. Within
+    one column, visit all disconnected segments from one side to the other"
+    (`FillRectilinear.cpp`). It sweeps one island at a time, so it doesn't order lines across
+    separate islands or objects (`Fill.cpp`, read). Bambu's wiki and release notes don't describe
+    it. One user's report of uneven gloss where holes broke up the top lines was closed after they
+    found it fixed by this pattern
+    ([#12488](https://github.com/bambulab/BambuStudio/issues/12488)). No other maker tests were
+    found.
+  - Use `globalmonotonicline` for a visible top face that holes, slots or bosses split into strips.
+    It cost 27 s (2%) on the test plate, all of it from hops over holes. On the unbroken top of a
+    bar on the same plate it made the same moves as `monotonicline`. It changes only the order of
+    the top lines, not their spacing or width (`FillRectilinear.cpp`), so strength is unchanged
+    (inference). Keep the preset's `monotonicline` on a plain face, a hidden one, or an ironed one.
+    Ironing runs its own `ironing_pattern`, zig-zag by default (`Fill.cpp`), over the top, and
+    added 16 minutes to the test plate with either pattern (`ironing_type` top: 40m 20s and
+    40m 48s).
+  - `bottom_surface_pattern`, `internal_solid_infill_pattern` and `sub_top_surface_pattern` offer
+    the same list (`PrintConfig.cpp`). A bottom set to `globalmonotonicline` took effect through
+    `just slice`: its first layer went from 13 to 138 retractions. Leave the bottom at `monotonic`:
+    it lies on the textured plate, which sets its finish (inference).
+  - `sub_top_surface_pattern` ("Sub-top surface pattern", default `monotonic`, added in 2.8.3) sets
+    the solid layer under a top face, whose lines "can print through and mark the top" (its
+    tooltip).
 - Arc fitting: keep `enable_arc_fitting` 0 on the X2D. Its firmware (01.01.00.00 and later) does
   its own curve planning, and Bambu Studio 2.9.1 sets arc fitting 0 for printers with it (Bambu
   Studio commit d225c9a1df; X2D firmware release history on the Bambu wiki).
