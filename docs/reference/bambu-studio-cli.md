@@ -1,11 +1,11 @@
 # Bambu Studio command line
 
-Every option of the Bambu Studio 02.09.01.70 command line, the latest public release
-(`gh release list -R bambulab/BambuStudio`, 2026-11-05), and what `just slice` does with each.
+Every option of the Bambu Studio 02.09.02.65 command line, the latest public release
+(`gh release list -R bambulab/BambuStudio`, 2026-12-23), and what `just slice` does with each.
 Sources:
 
-- `--help` of `/Applications/BambuStudio.app/Contents/MacOS/BambuStudio`, which lists 57 options.
-  Its text is the same as in 02.08.02.61, apart from the version line (diffed 2026-11-05);
+- `--help` of `/Applications/BambuStudio.app/Contents/MacOS/BambuStudio`, which lists 60 options
+  (compared with the table 2026-12-23);
 - Bambu's [Command Line Usage wiki](https://github.com/bambulab/BambuStudio/wiki/Command-Line-Usage)
   (last edited 2026-03-31), which lists 16 of them;
 - the source at tag v02.08.02.61, which the line numbers below cite: `src/libslic3r/PrintConfig.cpp` (`CLIActionsConfigDef`,
@@ -39,6 +39,7 @@ How eitri uses them is in [bambu-x2d.md](bambu-x2d.md), "Bambu Studio from the c
 | `--downward-settings "m1.json;m2.json"` | Machines for `--downward-check` | | cli |
 | `--enable-timelapse` | Slice as for a timelapse. In the source, it only keeps the prime tower of a one-filament print when `timelapse_type` is smooth (BambuStudio.cpp ~4178–4190) | | cli |
 | `--estimate-mode` | After a machine switch, fill filament presets and extruder state for estimates | | cli |
+| `--import-positions positions.json` | Import model instance positions from a JSON file that arrange exported | | cli |
 | `--load-assemble-list file.json` | Load an assembly object list | | cli |
 | `--load-custom-gcodes file.json` | Load custom G-code | | cli |
 | `--load-filament-ids "1,2,3,1"` | Filament per object | | cli |
@@ -48,10 +49,12 @@ How eitri uses them is in [bambu-x2d.md](bambu-x2d.md), "Bambu Studio from the c
 | `--makerlab-version version` | MakerLab version written into the 3MF | | cli |
 | `--metadata-name "n1;n2"` | Metadata names added to the 3MF | | cli |
 | `--metadata-value "v1;v2"` | Metadata values added to the 3MF | | cli |
+| `--old-to-new-filament-map "1,2,3,5,6"` | Map each old filament ID to a new one. IDs start at 1, and the list is as long as the old filament count | | cli |
 | `--outputdir dir` | Folder for exported files | yes | slice |
 | `--skip-modified-gcodes option` | Skip G-code in the 3MF changed from the printer or filament presets | | cli |
 | `--skip-objects "3,5,10"` | Skip these objects | | cli |
 | `--skip-useless-pick option` | Don't write the unused pick and top images into the 3MF | | cli |
+| `--switch-process option` | On a machine switch with no process given, load the new machine's system process of the same layer height, and keep the keys in `different_settings_to_system` | | cli |
 | `--uptodate-filaments "f1.json;…"` | Filament settings for `--uptodate` | | cli |
 | `--uptodate-settings "s1.json;s2.json"` | Machine and process settings for `--uptodate` | | cli |
 | `--arrange option` | 0 off, 1 on, other auto | yes | slice (0) |
@@ -64,7 +67,7 @@ How eitri uses them is in [bambu-x2d.md](bambu-x2d.md), "Bambu Studio from the c
 | `--rotate-x angle` | Rotate about X, in degrees | | cli |
 | `--rotate-y angle` | Rotate about Y, in degrees | | cli |
 | `--scale factor` | Scale the model | yes | cli |
-| `--export-3mf file.3mf` | Export the project as 3MF | yes | slice |
+| `--export-3mf file.3mf` | Export the project as 3MF | yes | slice (`.project.3mf`, `.gcode.3mf`) |
 | `--export-png option` | PNG of plate i, or 0 for all | | slice (`-plate.png`) |
 | `--export-settings file.json` | Export the settings | yes | slice (`-settings.json`) |
 | `--export-slicedata dir` | Export slicing data to a folder | yes | cli |
@@ -74,7 +77,7 @@ How eitri uses them is in [bambu-x2d.md](bambu-x2d.md), "Bambu Studio from the c
 | `--info` | Print the model's information | yes | cli |
 | `--load-defaultfila option` | Use the first filament for objects without one | | cli |
 | `--load-slicedata dir` | Load cached slicing data | yes | cli |
-| `--min-save option` | Export the smallest 3MF | | cli |
+| `--min-save option` | Export the smallest 3MF. A flag: it takes no value | | slice (`.gcode.3mf`) |
 | `--mstpp time` | Maximum slicing time per plate, in seconds | | cli |
 | `--mtcpp count` | Maximum triangles per plate | | cli |
 | `--no-check` | Skip validity checks, such as G-code path conflicts | | cli |
@@ -95,6 +98,10 @@ How eitri uses them is in [bambu-x2d.md](bambu-x2d.md), "Bambu Studio from the c
   the sliced 3MF. It writes a 512 × 512 `plate_<i>_<view>.png` (~8175–8215). Every view frames
   the objects alone, without the bed or supports (views 0, 1, 2 and 10 tested 2026-11-04). It
   shows what Bambu Studio loaded, but not where it sits on the plate.
+- **`--min-save`** leaves the model out of the exported 3MF and keeps the G-code, settings and
+  thumbnails (`SaveStrategy::SkipModel`, BambuStudio.cpp ~9585, master 2026-12-20), as the app's
+  "Export plate sliced file" does (Plater.cpp ~28013). It takes no value: `--min-save 1` failed
+  with "No such file: 1" (tested 2026-12-20). Without `--slice` the 3MF holds no G-code (tested).
 - **`--export-settings`** matches the sliced 3MF's `Metadata/project_settings.config`, but leaves
   out `extruder_nozzle_stats_new` (tested 2026-11-04).
 - **Not in `--help`:** the source defines `export_svg`, `cut`, `cut_grid`, `cut_x`, `cut_y`,

@@ -1,0 +1,67 @@
+#!/bin/bash
+# Add a variable layer height profile and height ranges to a sliced project, then slice it again with its own settings.
+# just slice can't carry either, so a model that needs them runs this after just slice, from its project's
+# slice.sh (docs/reference/project-format.md).
+# Usage: [PROFILE="z0;h0;z1;h1;..."] tools/reslice STEM.project.3mf LAYER_HEIGHT ["ZMIN ZMAX key=value ..." ...]
+# PROFILE is Bambu Studio's variable layer height table for object 1 (Metadata/layer_heights_profile.txt,
+# the file the app's variable layer height tool writes). Heights are interpolated between the z values,
+# so a ramp leaves no line where the height changes, as a height range's step can. It starts
+# "0;<first layer height>", ends at the object's height, and keeps every height within the nozzle's
+# 0.08-0.28 (Bambu Studio PrintObject.cpp, update_layer_height_profile). With PROFILE set it decides
+# every layer's height.
+# Each quoted argument is one height range (Metadata/layer_config_ranges.xml, object id 1). A range gets
+# layer_height LAYER_HEIGHT unless it sets its own. Ranges must not overlap.
+# A PROFILE whose layers don't end at the object's height leaves the top a few hundredths off: tune one of
+# its z values with tools/profile-layers, and check max_z_height in the G-code header that this prints.
+# The result replaces STEM.project.3mf, the same slice without the model goes to the print file STEM.gcode.3mf,
+# and the settings go to STEM-settings.json, as just slice writes them.
+set -euo pipefail
+in=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); lh=$2; shift 2
+[[ "$in" == *.project.3mf ]] || { echo "tools/reslice takes a <stem>.project.3mf from just slice, not $1." >&2; exit 1; }
+bambu=${BAMBU_APP:-/Applications/BambuStudio.app}/Contents/MacOS/BambuStudio
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/Metadata"
+cp "$in" "$work/in.3mf"
+(cd "$work" && zip -q -d in.3mf Metadata/plate_1.gcode Metadata/plate_1.gcode.md5 > /dev/null)
+(cd "$work" && zip -q -d in.3mf Metadata/layer_config_ranges.xml Metadata/layer_heights_profile.txt > /dev/null 2>&1) || true
+if (($# > 0)); then
+    {
+        echo '<?xml version="1.0" encoding="utf-8"?>'
+        echo '<objects>'
+        echo ' <object id="1">'
+        for r in "$@"; do
+            set -- $r
+            echo "  <range min_z=\"$1\" max_z=\"$2\">"
+            shift 2
+            [[ " $* " == *" layer_height="* ]] || echo "   <option opt_key=\"layer_height\">$lh</option>"
+            for kv in "$@"; do echo "   <option opt_key=\"${kv%%=*}\">${kv#*=}</option>"; done
+            echo '  </range>'
+        done
+        echo ' </object>'
+        echo '</objects>'
+    } > "$work/Metadata/layer_config_ranges.xml"
+    (cd "$work" && zip -q in.3mf Metadata/layer_config_ranges.xml)
+fi
+if [[ -n "${PROFILE:-}" ]]; then
+    printf 'object_id=1|%s\n' "$PROFILE" > "$work/Metadata/layer_heights_profile.txt"
+    (cd "$work" && zip -q in.3mf Metadata/layer_heights_profile.txt)
+fi
+# Slice twice, as just slice does: to the project, and with --min-save to the print file, which leaves the model out.
+for out in out.3mf out.gcode.3mf; do
+    min=()
+    [[ $out == *.gcode.3mf ]] && min=(--min-save)
+    (cd "$work" && "$bambu" --slice 0 --outputdir "$work" ${min[@]+"${min[@]}"} --export-3mf $out \
+        --export-settings settings.json --filament-map-mode Manual --filament-map 1 in.3mf > log 2>&1) \
+        || { tail -20 "$work/log" >&2; exit 1; }
+    # Keep the plate's filament map Manual, as just slice does.
+    (cd "$work" && unzip -q -o $out Metadata/model_settings.config \
+        && sed -i '' 's/key="filament_map_mode" value="[^"]*"/key="filament_map_mode" value="Manual"/' Metadata/model_settings.config \
+        && zip -q $out Metadata/model_settings.config)
+done
+stem=${in%.project.3mf}
+mv "$work/out.3mf" "$in"
+mv "$work/out.gcode.3mf" "$stem.gcode.3mf"
+mv "$work/settings.json" "$stem-settings.json"
+# The header is in the G-code's first lines; head closes the pipe early, so its status is not checked.
+(unzip -p "$stem.gcode.3mf" Metadata/plate_1.gcode | head -40 | grep -E "total estimated time|filament weight|total layer number|max_z_height") || true

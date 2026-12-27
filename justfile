@@ -56,7 +56,7 @@ plate_view := "0"
 
 # Bambu Studio options that slice sets itself, so a .slice.json "cli" list can't pass them
 # (docs/reference/bambu-studio-cli.md).
-slice_owned := "--arrange --load-settings --load-filaments --slice --outputdir --export-3mf --export-png --camera-view --export-settings --help"
+slice_owned := "--arrange --load-settings --load-filaments --slice --outputdir --export-3mf --min-save --export-png --camera-view --export-settings --help"
 manual_url := "https://csm.bblcdn.com/hub/7c58718aaa2e40edab56efb87419a96a.pdf"
 
 # Compile a model to a 3MF, after deleting the stem's old 3MF, summary and PNGs. On any OpenSCAD
@@ -75,12 +75,6 @@ build name set="":
             exit 1
         fi
     done
-    # slice writes <stem>-print.3mf, so a set named print, or ending in -print, would share a
-    # file with a slice.
-    if [[ "$set_name" == print || "$set_name" == *-print ]]; then
-        echo "Set name \"$set_name\" is reserved: slice writes <model>[-<set>]-print.3mf, so a set can't be \"print\" or end in \"-print\"." >&2
-        exit 1
-    fi
     shopt -s nullglob
     # A model is <project>.scad or <project>-*.scad; any other .scad file is a helper.
     srcs=()
@@ -169,10 +163,12 @@ verify name set="": (check name set) (render name set)
 # .slice.json.
 [script]
 slice name set="": (check name set)
-    # Writes out/<model>/<stem>-print.3mf, Bambu Studio's picture of the objects <stem>-plate.png
-    # and the slice's full settings <stem>-settings.json, and prints
-    # {model,print_time,filament_g,layer_height,bed}. Process values in
-    # projects/<project>/<model>.slice.json, such as layer_height, override the preset's. The slice
+    # Writes out/<model>/<stem>.gcode.3mf, the print file: the slice without the model, which
+    # Bambu Studio opens ready to print. Also writes <stem>.project.3mf, the same slice with the
+    # model, which tools/reslice takes and the app opens as a project to change; Bambu Studio's
+    # picture of the objects <stem>-plate.png; and the slice's full settings
+    # <stem>-settings.json. Prints {model,print_time,filament_g,layer_height,bed}. Process values
+    # in projects/<project>/<model>.slice.json, such as layer_height, override the preset's. The slice
     # fails when a requested value isn't in the sliced 3MF's settings. Its "cli" list holds other
     # Bambu Studio options, such as ["--enable-timelapse"].
     projects={{ quote(projects) }} name={{ quote(name) }} app={{ quote(bambu_app) }}
@@ -180,7 +176,8 @@ slice name set="": (check name set)
     bambu="$app/Contents/MacOS/BambuStudio"
     export BAMBU_APP="$app"
     [[ -x "$bambu" ]] || { echo "FAIL: no Bambu Studio at $bambu." >&2; exit 1; }
-    rm -f "$dir/$stem-plate.png" "$dir/$stem-settings.json"
+    rm -f "$dir/$stem.gcode.3mf" "$dir/$stem.project.3mf" "$dir/$stem-plate.png" \
+        "$dir/$stem-settings.json"
     shopt -s nullglob
     # build found exactly one model file; a .scad file not named for its project is a helper.
     own="" own_json="{}" project_dir=""
@@ -257,20 +254,28 @@ slice name set="": (check name set)
         ' "$dir/$stem.summary.json")
     tools/openscad -D "file=\"$dir/$stem.3mf\"" -D "shift=$move" -O export-3mf/color-mode=none \
         -o "$work/placed.3mf" tools/mesh.scad
-    status=0
-    (cd "$work" && "$bambu" --arrange 0 --load-settings "machine.json;process.json" \
-        --load-filaments filament.json --slice 0 --outputdir "$work" \
-        --export-3mf "$stem-print.3mf" --export-settings settings.json \
-        --filament-map-mode Manual --filament-map {{ quote(hotend) }} \
-        ${cli[@]+"${cli[@]}"} placed.3mf) > "$work/log" 2>&1 || status=$?
-    if ((status != 0)) || [[ ! -s "$work/$stem-print.3mf" ]]; then
-        result=$(jq -r '"\(.error_string) (return_code \(.return_code))"' "$work/result.json" \
-            2> /dev/null || true)
-        echo "FAIL $stem: no $stem-print.3mf. Bambu Studio exited $status${result:+: $result}." >&2
-        { grep -v -E '\[(trace|debug|info)\]|ZFiller' "$work/log" || true; } | tail -n 20 >&2
-        exit 1
-    fi
-    unzip -q -o "$work/$stem-print.3mf" Metadata/plate_1.gcode Metadata/project_settings.config \
+    # Slice twice with the same options: once to the project, and once with --min-save, which
+    # leaves the model out as the app's "Export plate sliced file" does. The app opens a 3MF that
+    # holds G-code and no model in Preview with Print plate enabled (BambuStudio.cpp ~9585,
+    # Plater.cpp ~13811, master 2026-12-20; tested in 02.09.02.65, 2026-12-20).
+    for f in "$stem.project.3mf" "$stem.gcode.3mf"; do
+        min=()
+        [[ "$f" == *.gcode.3mf ]] && min=(--min-save)
+        status=0
+        (cd "$work" && "$bambu" --arrange 0 --load-settings "machine.json;process.json" \
+            --load-filaments filament.json --slice 0 --outputdir "$work" ${min[@]+"${min[@]}"} \
+            --export-3mf "$f" --export-settings settings.json \
+            --filament-map-mode Manual --filament-map {{ quote(hotend) }} \
+            ${cli[@]+"${cli[@]}"} placed.3mf) > "$work/log" 2>&1 || status=$?
+        if ((status != 0)) || [[ ! -s "$work/$f" ]]; then
+            result=$(jq -r '"\(.error_string) (return_code \(.return_code))"' "$work/result.json" \
+                2> /dev/null || true)
+            echo "FAIL $stem: no $f. Bambu Studio exited $status${result:+: $result}." >&2
+            { grep -v -E '\[(trace|debug|info)\]|ZFiller' "$work/log" || true; } | tail -n 20 >&2
+            exit 1
+        fi
+    done
+    unzip -q -o "$work/$stem.gcode.3mf" Metadata/plate_1.gcode Metadata/project_settings.config \
         -d "$work"
     # A filament or machine key in the .slice.json can't take effect through the process profile,
     # so test that each requested value reached the slice. A string also matches a list of equal
@@ -288,26 +293,28 @@ slice name set="": (check name set)
     # filament_map_mode at "Auto For Flush" (tested 2026-11-06), which the app keeps when it
     # reopens the 3MF (docs/reference/bambu-x2d.md, two-filament slicing). Set the plate's mode
     # too, so the app keeps the hotend.
-    unzip -q -o "$work/$stem-print.3mf" Metadata/model_settings.config -d "$work"
-    sed -i '' 's/key="filament_map_mode" value="[^"]*"/key="filament_map_mode" value="Manual"/' \
-        "$work/Metadata/model_settings.config"
-    (cd "$work" && zip -q "$stem-print.3mf" Metadata/model_settings.config)
-    mv "$work/$stem-print.3mf" "$dir/$stem-print.3mf"
+    for f in "$stem.project.3mf" "$stem.gcode.3mf"; do
+        unzip -q -o "$work/$f" Metadata/model_settings.config -d "$work"
+        sed -i '' 's/key="filament_map_mode" value="[^"]*"/key="filament_map_mode" value="Manual"/' \
+            "$work/Metadata/model_settings.config"
+        (cd "$work" && zip -q "$f" Metadata/model_settings.config)
+        mv "$work/$f" "$dir/$f"
+    done
     [[ -s "$work/settings.json" ]] \
         || { echo "FAIL $stem: Bambu Studio wrote no settings.json." >&2; exit 1; }
     mv "$work/settings.json" "$dir/$stem-settings.json"
-    # --export-png must be Bambu Studio's only action, so it runs again on the sliced 3MF
+    # --export-png must be Bambu Studio's only action, so it runs again on the sliced project
     # (BambuStudio.cpp ~6410, v02.08.02.61).
     png="$work/plate_1_"{{ quote(plate_view) }}".png"
     (cd "$work" && "$bambu" --export-png 1 --camera-view {{ quote(plate_view) }} \
-        --outputdir "$work" "$dir/$stem-print.3mf") > "$work/png.log" 2>&1 || true
+        --outputdir "$work" "$dir/$stem.project.3mf") > "$work/png.log" 2>&1 || true
     if [[ ! -s "$png" ]]; then
         echo "FAIL $stem: Bambu Studio wrote no plate PNG." >&2
         { grep -v -E '\[(trace|debug|info)\]' "$work/png.log" || true; } | tail -n 20 >&2
         exit 1
     fi
     mv "$png" "$dir/$stem-plate.png"
-    # Read the results from the sliced 3MF: time and grams from its G-code header, the rest from
+    # Read the results from the print file: time and grams from its G-code header, the rest from
     # its settings.
     head=$(sed '/^; HEADER_BLOCK_END/q' "$work/Metadata/plate_1.gcode")
     jq -c -n --arg model "$stem" --arg head "$head" \
@@ -321,6 +328,15 @@ slice name set="": (check name set)
         | (to_entries | map(select(.value == null).key)) as $missing
         | if $missing == [] then .
           else "FAIL \($model): the sliced 3MF has no \($missing | join(", ")).\n" | halt_error(1) end'
+
+# Review a sliced file from its G-code: fail on what can't print, and draw the pictures that the
+# review-print skill's reviewer judges, in <file without its extension>-review/.
+review file *args:
+    tools/review-print {{ quote(file) }} {{ args }}
+
+# Report a sliced file's hotend changes, cooling, travel and small features (--json for every row).
+flow file *args:
+    tools/print-flow {{ quote(file) }} {{ args }}
 
 # Check every model and each of its parameter sets. The checks write to a temporary folder that
 # is removed on exit, so check-all never changes the out folder, and it writes no renders.

@@ -22,6 +22,9 @@ description: Designs, changes and verifies a 3D-printable OpenSCAD model in eitr
   you learn in `bambu-x2d.md`.
 - A fact about the user's own setup that `projects/printer.md` doesn't give, such as which hotend
   the AMS feeds, is a question for the user. Don't guess it.
+- Before assigning a filament to the auxiliary hotend, check its rating in
+  `docs/reference/bambu-x2d.md`, Auxiliary hotend filaments. If it isn't rated Available, or it
+  would print a visible surface there, tell the user and get their OK before slicing.
 - Before using a filament in a role it wasn't made for, such as a support interface, read its
   Bambu store page and data sheet.
 - Beyond CLAUDE.md's dimension rule, a size you would choose, such as a wall width, is a
@@ -38,15 +41,15 @@ description: Designs, changes and verifies a 3D-printable OpenSCAD model in eitr
   - orientation: which faces show steps or need supports, and the weak direction across layers.
   - one print or several pieces.
   - fit test prints against time.
+  - how each visible top face and gentle slope will look (Print quality, below).
 
   The user's choices go in the brief's Decisions, and the slicer values in `<model>.slice.json`.
 - When holes, slots or bosses split a visible top face, set `"top_surface_pattern":
   "globalmonotonicline"` in `<model>.slice.json` without asking. It prints the face as one sweep
   and adds about 2% to the time. Keep the preset's pattern on a plain, hidden or ironed top
   (`docs/reference/bambu-x2d.md`, Top surfaces).
-- Give a fit test's `.slice.json` the same values as the model it tests: layers, speeds, walls,
-  infill and supports. Then it prints to the same size, flexes the same, and its supported faces
-  match.
+- Slice a test of fit, flex or a supported face in the final print's model and support filaments,
+  with the same layers, speeds, walls, infill and supports.
 
 ## After every change
 
@@ -95,13 +98,24 @@ sips -Z 1024 <scratchpad>/crop.png
   piece toward its partner by the intended gap and intersect the two. Run `tools/openscad` on it
   with `OPENSCADPATH=<repo>/lib:<repo>/projects/<project>`. Exit 1 with "Current top level object
   is empty" means the gap holds (touching counts as empty); a solid shows where it closes.
-- **Supports:** after slicing a model with supports, print the z range of each support feature
-  from the G-code (`docs/reference/bambu-x2d.md`, Inspecting a sliced 3MF). Support can reach
-  features the settings were meant to keep it from.
-- **Brim:** count the G-code's `; FEATURE: Brim` lines. Support on the first layer removes the
-  brim at any width (`docs/reference/bambu-x2d.md`, Supports).
 - **Same geometry after a refactor:** compare the two builds' vertex and triangle lists, since the
   3MF's metadata (creation date, UUIDs) changes on every build.
+
+## Print quality
+
+Before the hand-over slice, check how the print will look. Settings that affect it, with test
+results, are in these entries of `docs/reference/bambu-x2d.md`: Decks over hollow pots, Top
+surfaces, Variable layer height, Scarf seam and Fine finish. Back any other setting chosen for looks
+with a cited source.
+
+- **Visible top faces:** plot the top ~40 layers' paths from the G-code by `; FEATURE:` and read the
+  plot for what holds the top up, the longest unsupported bridge run, and whether the line pattern
+  suits the form.
+- **Gentle slopes:** a slope at angle a from horizontal leaves a step of `layer_height / tan(a)` per
+  layer. Where steps show, thin the layers there with a variable layer height profile that ramps
+  between heights.
+- **Seams:** check in the G-code where they fall, and that they keep a regular form regular.
+- **Features that repeat round an axis:** check in mesh sections that they close evenly.
 
 ## Parameter sets
 
@@ -114,35 +128,50 @@ sips -Z 1024 <scratchpad>/crop.png
 
 ## Hand-over
 
-Slice last, after the final `verify`. `just slice <model> [set]` runs `check`, slices with the
-justfile's presets and the model's `.slice.json` (key rules: `docs/reference/bambu-x2d.md`,
-Overrides), fails naming any key that didn't take effect, writes `out/<model>/<stem>-print.3mf`,
-and prints `{model,print_time,filament_g,layer_height,bed}`. It also writes `<stem>-settings.json`, the
-slice's full settings, and `<stem>-plate.png`, Bambu Studio's picture of the objects it loaded.
-Read the PNG to confirm the orientation and that no piece is missing. It shows neither the bed nor
-the supports. Other Bambu Studio options, such as `--rotate`, go in the `.slice.json` `"cli"` list
-(`docs/reference/bambu-studio-cli.md`). A later build keeps these files, so slice again after any
-change. Run a separate `just slice` for each model and set, not a shell loop: zsh passes
-an unquoted `$a` that holds "model set" as one argument. `just slice` rebuilds the model, which
-deletes its renders, so run `just render` before reading them again.
+Slice last, after the final `verify`. If the project has `slice.sh`, slice each model only through
+it: `projects/<project>/slice.sh <model> [set]` from eitri's root. It holds the model's filament,
+preset and the steps `just slice` can't carry (`docs/reference/project-format.md`, Layout). When a
+model needs height ranges, a layer profile or a modifier, add its whole sequence to `slice.sh`, or
+create the file. After `just slice`, `tools/reslice` adds the ranges and profile to
+`<stem>.project.3mf`, slices it again and writes both files. End the sequence with it, so the
+print file holds every step. `tools/profile-layers` tunes a profile so the last layer ends at the
+model's height. Then check the print file: `unzip -p <stem>.gcode.3mf
+Metadata/layer_config_ranges.xml` and `Metadata/layer_heights_profile.txt` hold what was asked
+for, and the G-code header's `max_z_height` is the model's height.
+
+`just slice <model> [set]` writes to `out/<model>/`: `<stem>.gcode.3mf`, the print file;
+`<stem>.project.3mf`, the same slice with the model, which the app must slice again before it
+prints; `<stem>-settings.json`; and `<stem>-plate.png`. Read the PNG to confirm the orientation and
+that no piece is missing. It shows neither the bed nor the supports. The key rules for `.slice.json`
+are in `docs/reference/bambu-x2d.md`, Overrides. Other Bambu Studio options, such as `--rotate`, go
+in its `"cli"` list (`docs/reference/bambu-studio-cli.md`). A later build keeps these files, so
+slice again after any change. Run a separate `just slice` for each model and set, not a shell loop:
+zsh passes an unquoted `$a` that holds "model set" as one argument. `just slice` rebuilds the model,
+which deletes its renders, so run `just render` before reading them again.
 
 `just slice` takes one filament. For a second one, such as a support interface on the auxiliary
-hotend, slice with the command in `docs/reference/bambu-x2d.md`, Supports, and record the
-settings in the brief. Before hand-over, compare the support keys with Bambu Studio's
+hotend, slice with the command in `docs/reference/bambu-x2d.md`, Supports, once more with
+`--min-save` for the `.gcode.3mf`, and record the settings in the brief. Before hand-over, compare the support keys with Bambu Studio's
 recommendation (`support_recommended_params.json`) and Bambu's support guide for that pair of
 filaments, and check in the G-code that the second filament prints only where intended, on the
 intended hotend.
 
-Then tell the user:
+Tell the user nothing is ready until the `review-print` skill has passed this exact file. Then give:
 
-- the `-print.3mf` path and the plate it was sliced for, the slice line's `bed`: the printer checks
-  that the plate matches (manual §6.4.2, in `docs/reference/bambu-x2d.md`). The plain
-  `<stem>.3mf` stays for slicing in the app;
+- the `<stem>.gcode.3mf` path, to open and print with no slicing, and the plate it was sliced
+  for, the slice line's `bed`: the printer checks that the plate matches (manual §6.4.2, in
+  `docs/reference/bambu-x2d.md`). `<stem>.project.3mf` is for changing settings in the app;
+- the check before printing: in Preview, set Color Scheme to "Layer Height", and compare the
+  layer count on the slider and the grams with the slice line. The window's total time includes
+  preparation, so it runs longer than the slice line's `print_time`;
 - the print orientation: which face sits on the bed;
-- the check's and the slice's JSON lines, quoted;
-- the five renders read from the final build, and the `-plate.png` read from the slice, by file
-  name;
+- the slice's JSON line, quoted;
 - every assumed value, with the parameter that holds it;
-- what to check on the print: fits, sizes and features the check and renders can't confirm.
+- what to check on the print: fits, sizes and features the check and renders can't confirm;
+- for a print that needed `slice.sh`, that the project opens with its ranges and profile, but
+  slicing the plain `<stem>.3mf` in the app, or a plain `just slice`, drops them.
+
+When the user asks to open a print file, run `open -n -a /Applications/BambuStudio.app <absolute
+path>`. It opens a new window and doesn't disturb one the user has open.
 
 When the user reports a print, add a row to the brief's Prints table.
