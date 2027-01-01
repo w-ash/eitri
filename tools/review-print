@@ -1,0 +1,1130 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["numpy", "opencv-python-headless"]
+# ///
+"""Review a sliced file from its G-code: fail on what can't print, and draw what a reviewer must judge.
+
+Usage: tools/review-print FILE [--out FOLDER]                 FILE is a .gcode.3mf, .3mf or .gcode
+       tools/review-print FILE --look X,Y,Z [--size MM] [--out FOLDER]
+The first form writes report.txt and pictures to FOLDER (default: <FILE without extension>-review),
+prints the report, and exits 1 when a check fails. The second draws one place: its layer from above and
+two cuts through it. Coordinates are bed millimeters, as in the report. It reads Bambu Studio G-code
+with relative extrusion. LIMITS holds each limit with its source or the word "judgment".
+"""
+import argparse
+import hashlib
+import math
+import re
+import shutil
+import sys
+import zipfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+LIMITS = {
+    # name: (value, where it comes from)
+    "air_gap": (0.3, "judgment: a line laid more than this above what is under it touches nothing; "
+                     "Bambu's largest layer for a 0.4 mm nozzle is 0.28"),
+    "air_area": (2.0, "judgment: mm2 that start in the air; a smaller speck droops but doesn't spread"),
+    "ledge_area": (10.0, "judgment: mm2 past that reach at one place; 8 in a groove's roof printed well "
+                         "(projects/planters/planters.md, star-silk)"),
+    "ledge": (2.0, "docs/reference/bambu-x2d.md, Supports: a flat overhang needs support past about 2 mm"),
+    "bridge": (20.0, "judgment: Bambu's PLA Basic and PETG Basic data sheets give 30 mm as the most; the longest that "
+                     "printed well here is 17 mm (projects/jwst/jwst.md)"),
+    "hold": (0.6, "judgment, set between an arm that came off its foot and the same arm that held with a "
+                  "brim and a post: MPa at the foot's edge for a 1 N push at the piece's far end"),
+    "patch": (20.0, "judgment: mm2 of one hotend's first layer that lies alone on the plate"),
+    "patch_pla": (5.0, "judgment: the same for PLA, which holds better: patches of 8 mm2 printed well "
+                       "(projects/jwst/jwst.md, joint test)"),
+    "support_patch": (100.0, "judgment: mm2 on the plate under a support that stands alone; one of 77 printed badly"),
+    "prime": ("filament_prime_volume", "Bambu Studio's own setting, 45 mm3 in its presets (PrintConfig.cpp); not asked of "
+                                       "the main hotend's start, which the start code's load line primes"),
+    "own_gap": (0.2, "Bambu's Support wiki, in docs/reference/bambu-x2d.md, Supports: about 0.2 mm above "
+                     "support of the same filament"),
+    "own_area": (40.0, "judgment: mm2 of the piece on or against support of its own material; 32 round two feet came "
+                       "off (projects/pvc-needle/pvc-needle.md), 270 under a hinge had to be cut"),
+    "brim_edge": (5.0, "judgment: mm of a foot's edge that brim touches, in anything but PLA. The slicer lays brim "
+                       "against the foot even with a brim_object_gap of 0.1; in PLA it peeled off by hand "
+                       "(projects/needle/needle.md, Prints), in PETG it had to be cut"),
+    "thin": (0.7, "judgment: mm; one 0.42 mm line, or not quite two"),
+    "thin_height": (10.0, "judgment: a wall this many times higher than it is wide, in no closed shell, "
+                          "bends away from the nozzle"),
+}
+PX = 0.1  # mm per pixel of the maps
+NOT_MODEL = ("Support", "Support interface", "Support transition", "Brim", "Skirt", "Prime tower",
+             "Custom", "Undefined")
+MODEL, SUPPORT, BRIM = 1, 2, 3
+COLORS = [(60, 150, 30), (190, 70, 20), (30, 140, 230), (160, 40, 160), (40, 170, 190), (90, 90, 90)]  # BGR
+RED = (0, 0, 230)
+
+
+def limit(name):
+    return LIMITS[name][0]
+
+
+# ---- Reading
+
+
+class Path_:
+    """One run of the nozzle without a stop, a change of feature or a change of width."""
+    __slots__ = ("layer", "z", "h", "tool", "feature", "kind", "width", "pts", "e", "speed", "chain")
+
+
+def read_gcode(name):
+    """Return {plate name: text of its G-code} of a sliced file."""
+    if zipfile.is_zipfile(name):
+        with zipfile.ZipFile(name) as z:
+            plates = sorted(n for n in z.namelist() if re.fullmatch(r"Metadata/plate_\d+\.gcode", n))
+            return {Path(n).stem: z.read(n).decode(errors="ignore") for n in plates}
+    return {"plate_1": Path(name).read_text(errors="ignore")}
+
+
+def parse(text):
+    """Return the settings, the layers as [(z, h)], the paths in print order, and what each filament
+    extruded before each of its paths on the piece since it was loaded, as [(path number, tool, mm3)]."""
+    config = dict(m.groups() for m in re.finditer(r"^; ([a-z0-9_]+) = (.*)$", text, re.M))
+    if re.search(r"^M82\b", text, re.M):
+        sys.exit("FAIL: absolute extrusion (M82), which this script can't read")
+    area = math.pi * (float(config.get("filament_diameter", "1.75").split(",")[0]) / 2) ** 2
+    count = len(config.get("filament_type", "PLA").split(";"))
+    layers, paths, primes = [], [], []
+    x = y = 0.0
+    tool, feature, width, height, speed = 0, "Custom", 0.42, 0.2, 0.0
+    primed, fresh, change, chain, now = 0.0, True, False, 0, None
+    points = []
+
+    def close():
+        nonlocal now, points
+        if now is not None:
+            now.pts = np.array(points, dtype=np.float32)
+            paths.append(now)
+        now, points = None, []
+
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        c = line[0]
+        if c == "G":
+            words = line.split(";", 1)[0].split()
+            code = words[0]
+            if code == "G130":  # the start code's nozzle load line
+                primed += sum(float(w[1:]) for w in words[1:] if w[0] == "E") * area
+                continue
+            if code not in ("G0", "G1", "G2", "G3"):
+                continue
+            nx, ny, e, i, j = x, y, 0.0, 0.0, 0.0
+            try:
+                for w in words[1:]:
+                    k = w[0]
+                    if k == "X": nx = float(w[1:])
+                    elif k == "Y": ny = float(w[1:])
+                    elif k == "E": e = float(w[1:])
+                    elif k == "F": speed = float(w[1:]) / 60
+                    elif k == "I": i = float(w[1:])
+                    elif k == "J": j = float(w[1:])
+            except ValueError:
+                continue
+            if e > 0 and (nx != x or ny != y) and layers and not change and feature != "Custom":
+                if feature == "Prime tower" or feature == "Skirt":
+                    primed += e * area
+                    close()
+                    chain += 1
+                else:
+                    if now is None:
+                        now = Path_()
+                        now.layer, now.z, now.tool, now.feature = len(layers) - 1, layers[-1][0], tool, feature
+                        now.kind = (BRIM if feature == "Brim" else
+                                    SUPPORT if feature.startswith("Support") else MODEL)
+                        now.h = height if now.kind == SUPPORT else layers[-1][1]
+                        now.width, now.e, now.speed, now.chain = width, 0.0, speed, chain
+                        points = [(x, y)]
+                        if fresh:
+                            primes.append((len(paths), tool, primed))
+                            fresh = False
+                    if code in ("G2", "G3") and (i or j):
+                        cx, cy, r = x + i, y + j, math.hypot(i, j)
+                        a, b = math.atan2(y - cy, x - cx), math.atan2(ny - cy, nx - cx)
+                        turn = (b - a) % (2 * math.pi) if code == "G3" else -((a - b) % (2 * math.pi))
+                        steps = max(2, int(abs(turn) * r / 0.3))
+                        points += [(cx + r * math.cos(a + turn * k / steps), cy + r * math.sin(a + turn * k / steps))
+                                   for k in range(1, steps)]
+                    points.append((nx, ny))
+                    now.e += e * area
+            elif nx != x or ny != y:
+                close()
+                chain += 1
+            x, y = nx, ny
+        elif c == ";":
+            if line.startswith("; FEATURE:"):
+                close()
+                feature = line[10:].strip()
+            elif line.startswith("; LINE_WIDTH:"):
+                close()
+                width = float(line[13:])
+            elif line.startswith("; LAYER_HEIGHT:"):
+                close()
+                height = float(line[15:])
+                if layers and layers[-1][1] is None:
+                    layers[-1] = (layers[-1][0], height)
+            elif line.startswith("; Z_HEIGHT:"):
+                close()
+                chain += 1
+                layers.append((float(line[11:]), None))
+            elif line.startswith("; FilamentChangeGCodeStart"):
+                change = True
+            elif line.startswith("; FilamentChangeGCodeEnd"):
+                change = False
+        elif c == "T":
+            m = re.match(r"T(\d+)\b", line)
+            if m and int(m[1]) < count and (int(m[1]) != tool or not layers):
+                close()
+                if int(m[1]) != tool or fresh:
+                    primed = primed if not layers and int(m[1]) == tool else 0.0
+                tool, fresh = int(m[1]), True
+                chain += 1
+    close()
+    if not paths:
+        sys.exit("FAIL: no printed lines found")
+    return config, layers, paths, primes
+
+
+# ---- Maps
+
+
+class Frame:
+    """The part of the bed that the piece, its brim and its support cover, as pixels."""
+
+    def __init__(self, paths):
+        low = np.min([p.pts.min(0) for p in paths], 0) - 8
+        high = np.max([p.pts.max(0) for p in paths], 0) + 8
+        self.x0, self.y0 = map(float, low)
+        self.w, self.h = (int(math.ceil(v / PX)) for v in high - low)
+
+    def mask(self, paths):
+        m = np.zeros((self.h, self.w), np.uint8)
+        for p in paths:
+            q = np.rint((p.pts - (self.x0, self.y0)) / PX * 16).astype(np.int32)
+            cv2.polylines(m, [q], False, 1, max(1, round(p.width / PX)), cv2.LINE_8, 4)
+        return m
+
+    def at(self, px, py):
+        return self.x0 + px * PX, self.y0 + py * PX
+
+
+def far(mask):
+    """Return each pixel's distance to the mask, mm."""
+    if not mask.any():
+        return np.full(mask.shape, 1e6, np.float32)
+    return cv2.distanceTransform((mask == 0).astype(np.uint8), cv2.DIST_L2, 5) * PX
+
+
+def closed(mask, r):
+    """Fill gaps narrower than 2 r."""
+    grown = (far(mask) <= r).astype(np.uint8)
+    return cv2.distanceTransform(grown, cv2.DIST_L2, 5) * PX > r
+
+
+def spots(mask):
+    """Yield (area mm2, mask, box, middle pixel) of each connected spot."""
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    for k in range(1, n):
+        x, y, w, h, a = stats[k]
+        cut = labels[y:y + h, x:x + w] == k
+        d = cv2.distanceTransform(np.pad(cut, 1).astype(np.uint8), cv2.DIST_L2, 3)
+        my, mx = np.unravel_index(int(d.argmax()), d.shape)
+        yield a * PX * PX, cut, (x, y, w, h), (x + mx - 1, y + my - 1), float(d.max()) * 2 * PX
+
+
+class Groups:
+    """Connected bodies, joined layer by layer."""
+
+    def __init__(self):
+        self.parent = [0]
+
+    def new(self, n):
+        first = len(self.parent)
+        self.parent += range(first, first + n)
+        return first
+
+    def find(self, a):
+        while self.parent[a] != a:
+            self.parent[a] = self.parent[self.parent[a]]
+            a = self.parent[a]
+        return a
+
+    def join(self, a, b):
+        self.parent[self.find(a)] = self.find(b)
+
+
+def ahead(work, items, count=8):
+    """Yield work(item) in order, computed a few items ahead on other threads."""
+    with ThreadPoolExecutor(count) as pool:
+        waiting = deque()
+        for item in items:
+            waiting.append(pool.submit(work, item))
+            if len(waiting) > count:
+                yield waiting.popleft().result()
+        while waiting:
+            yield waiting.popleft().result()
+
+
+def hold(foot, middle, reach):
+    """Return the highest pull at the edge of a foot, MPa, for a 1 N push at `reach` mm from its middle."""
+    ys, xs = np.nonzero(foot)
+    u = np.stack([xs - middle[0], ys - middle[1]]) * PX
+    worst = 0.0
+    for k in range(12):
+        a = math.pi * k / 12
+        d = u[0] * math.cos(a) + u[1] * math.sin(a)
+        d = d - d.mean()
+        modulus = float((d * d).sum()) * PX * PX / max(float(np.abs(d).max()), PX)
+        worst = max(worst, reach / max(modulus, 1e-3))
+    return worst
+
+
+def analyze(config, layers, paths, primes):
+    """Return the failures as (check, text, place, mask), and the tables for the report."""
+    types = config.get("filament_type", "PLA").split(";")
+    release = [v == "1" for v in config.get("filament_is_support", "0").split(",")]
+    release += [False] * (len(types) - len(release))
+    prime = [float(v) for v in config.get("filament_prime_volume", "45").split(",")]
+    hotend = [int(v) for v in config.get("filament_map", "1").split(",")]
+    density = float(config.get("sparse_infill_density", "15%").rstrip("%") or 0) / 100
+    frame = Frame(paths)
+    shape = (frame.h, frame.w)
+    top = np.zeros(shape, np.float32)      # height of what is printed at each pixel; 0 is the plate
+    under = np.zeros(shape, np.uint8)      # what that is: MODEL, SUPPORT, or 0 for the plate
+    by = np.zeros(shape, np.uint8)         # its filament
+    body = np.zeros(shape, np.int32)       # its group
+    thin_run = np.zeros(shape, np.float32)  # height of one-line wall up to here
+    fails, table = [], {"pieces": [], "patches": [], "contacts": [], "primes": [], "specks": [0, 0.0], "air": []}
+    groups, bits = Groups(), []
+    contact, side, thin, spans = {}, {}, [], []
+    base = np.zeros(shape, np.int32)  # the support that stands on the brim or on the piece here
+    rest = np.zeros(shape, np.int32)  # the piece that lies on support here
+    joins = []
+    by_layer = {}
+    for number, p in enumerate(paths):
+        by_layer.setdefault(p.layer, []).append((number, p))
+
+    def same(a, b):
+        return types[a] == types[b] and not release[a] and not release[b]
+
+    def draw(index):
+        """Return one layer's maps, which need no other layer."""
+        z, h = layers[index]
+        here = by_layer[index]
+        model = [p for _, p in here if p.kind == MODEL]
+        support = [p for _, p in here if p.kind == SUPPORT]
+        m = frame.mask(model)
+        tools = np.zeros(shape, np.uint8)
+        for t in {p.tool for p in model}:
+            tools[frame.mask([p for p in model if p.tool == t]) > 0] = t
+        solid = m > 0
+        infill = [p for p in model if p.feature == "Sparse infill"]
+        if infill and density:
+            r = min(5.0, 0.42 / density * 0.8)
+            i = frame.mask(infill)
+            solid = solid | (closed(m, r) & (far(i) <= r))
+        s = np.zeros(shape, np.uint8)
+        s_tools, s_low = np.zeros(shape, np.uint8), np.full(shape, z - h, np.float32)
+        for t, height in {(p.tool, p.h) for p in support}:
+            k = frame.mask([p for p in support if p.tool == t and p.h == height]) > 0
+            s[k], s_tools[k], s_low[k] = 1, t, z - height
+        narrow = None
+        if m.any():
+            r = limit("thin") / 2
+            core = cv2.distanceTransform(np.pad(solid, 1).astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1] * PX > r
+            narrow = (m > 0) & (far(core) > r + PX)
+        return z, h, here, model, m, tools, solid, s, s_tools, s_low, narrow
+
+    order = sorted(by_layer)
+    for index, maps in zip(order, ahead(draw, order)):
+        z, h, here, model, m, tools, solid, s, s_tools, s_low, narrow = maps
+        plate = z - h < 0.05
+
+        # What starts in the air
+        gap = (z - h) - top
+        if not plate and m.any():
+            held = solid & (gap <= limit("air_gap"))
+            air = (m > 0) & ~held
+            if air.any():
+                away = far(held)
+                bridged = np.zeros(shape, np.uint8)
+                bridges(model, frame, held, away, bridged, spans, z)
+                n, labels = cv2.connectedComponents(m, connectivity=8)
+                touching = np.zeros(n, bool)
+                touching[np.unique(labels[held & (m > 0)])] = True
+                island = (m > 0) & ~touching[labels]
+                loose = island | (air & (away > limit("ledge")) & ~cv2.dilate(bridged, np.ones((3, 3))).astype(bool))
+                if loose.any():
+                    for a, cut, box, mid, wide in spots(loose):
+                        px, py = mid
+                        alone = bool(island[py, px])
+                        if a < limit("air_area" if alone else "ledge_area"):
+                            table["specks"][0] += 1
+                            table["specks"][1] = max(table["specks"][1], a)
+                            continue
+                        X, Y = frame.at(px, py)
+                        x, y, w, hh = box
+                        ledge = air[y:y + hh, x:x + w] & cut
+                        table["air"].append((a, X, Y, z, gap[py, px], under[py, px], alone,
+                                             float(away[y:y + hh, x:x + w][ledge].max()) if ledge.any() else 0.0,
+                                             int(tools[py, px]), box))
+        # Support that starts in the air
+        if s.any() and not plate:
+            n, labels = cv2.connectedComponents(cv2.dilate(s, np.ones((9, 9))), connectivity=8)
+            ok = (s > 0) & (s_low - top <= limit("air_gap"))
+            touching = np.zeros(n, bool)
+            touching[np.unique(labels[ok])] = True
+            for a, cut, box, mid, wide in spots((s > 0) & ~touching[labels]):
+                if a >= limit("air_area"):
+                    X, Y = frame.at(*mid)
+                    table["air"].append((a, X, Y, z, float(s_low[mid[1], mid[0]] - top[mid[1], mid[0]]),
+                                         under[mid[1], mid[0]], True, 0.0, int(s_tools[mid[1], mid[0]]), box))
+
+        # The piece against support: above it, below it, beside it
+        if not plate:
+            for name, on, low, mine, kind in (("on support", m > 0, z - h, tools, SUPPORT),
+                                              ("under support", s > 0, s_low, s_tools, MODEL)):
+                k = on & (under == kind) & (low - top <= limit("air_gap") + 0.05)
+                if k.any():
+                    distance = np.round(low - top, 2)
+                    keys = mine[k].astype(np.int64) * 1000000 + by[k].astype(np.int64) * 10000 \
+                        + np.clip(np.rint(distance[k] * 100), 0, 9999).astype(np.int64)
+                    for key, n in zip(*np.unique(keys, return_counts=True)):
+                        a, b, g = int(key // 1000000), int(key // 10000 % 100), int(key % 10000) / 100
+                        found = contact.setdefault((name, a, b, g), [0.0, 0, None])
+                        found[0] += n * PX * PX
+                        if n > found[1]:
+                            ys, xs = np.nonzero(k & (mine == a) & (by == b) & (np.abs(distance - g) < 0.006))
+                            c = len(xs) // 2
+                            found[1], found[2] = n, (*frame.at(xs[c], ys[c]), z)
+        if s.any() and m.any():
+            grown = cv2.dilate(m, np.ones((3, 3), np.uint8))
+            k = (grown > 0) & (s > 0)
+            if k.any():
+                near = cv2.dilate(tools, np.ones((3, 3), np.uint8))
+                for a, b in {(int(a), int(b)) for a, b in zip(near[k], s_tools[k])}:
+                    ys, xs = np.nonzero(k & (near == a) & (s_tools == b))
+                    found = side.setdefault((a, b), [0.0, 0, None])
+                    found[0] += len(xs) * PX * h
+                    if len(xs) > found[1]:
+                        c = len(xs) // 2
+                        found[1], found[2] = len(xs), (*frame.at(xs[c], ys[c]), z)
+
+        # One-line walls that stand alone
+        if narrow is not None:
+            before = cv2.dilate(thin_run, np.ones((3, 3), np.uint8))
+            thin_run = np.where(narrow, before + h, 0).astype(np.float32)
+            tall = thin_run >= limit("thin_height") * limit("thin")
+            if tall.any():
+                rooms = cv2.connectedComponents((~solid).astype(np.uint8), connectivity=4)[1]
+                for a, cut, (x, y, w, hh), mid, wide in spots(tall):
+                    if a < limit("air_area"):
+                        continue
+                    # A thin wall with a different room on each side is part of a closed shell, which is stiff.
+                    around = np.s_[y - 10:y + hh + 10, x - 10:x + w + 10]  # the frame's margin is wider
+                    beside = cv2.dilate(np.pad(cut, 10).astype(np.uint8), np.ones((19, 19), np.uint8)) > 0
+                    if len(np.unique(rooms[around][beside & ~solid[around]])) < 2:
+                        thin.append((a, float(thin_run[mid[1], mid[0]]), *frame.at(*mid), z))
+
+        # Join this layer to the bodies below it, then make it the new top
+        for mask, kind, mine, low, full in ((m, MODEL, tools, z - h, solid), (s, SUPPORT, s_tools, s_low, None)):
+            if not mask.any():
+                continue
+            if kind == SUPPORT:
+                full = (mask > 0) | (closed(mask, 1.5) & (m == 0))
+            n, labels, stats, _ = cv2.connectedComponentsWithStats(full.astype(np.uint8), connectivity=8)
+            first = groups.new(n - 1) - 1
+            k = (full & (under == kind) & (np.abs(low - top) < 0.05)) if not plate else np.zeros(shape, bool)
+            pairs = np.unique(labels[k].astype(np.int64) * (1 << 32) + body[k]) if k.any() else []
+            for v in pairs:
+                groups.join(first + int(v >> 32), int(v & 0xffffffff))
+                if kind == MODEL:
+                    joins.append((index, first + int(v >> 32), int(v & 0xffffffff)))
+            if kind == SUPPORT and not plate:
+                k = (mask > 0) & ((under == MODEL) | (under == BRIM)) & (low - top <= limit("air_gap"))
+                base[k] = labels[k] + first
+            if kind == MODEL and not plate:
+                k = (mask > 0) & (under == SUPPORT) & (low - top <= limit("air_gap"))
+                rest[k] = labels[k] + first
+            for c in range(1, n):
+                x, y, w, hh, a = stats[c]
+                bits.append((first + c, kind, index, z, (x, y, w, hh), a * PX * PX))
+            if kind == MODEL and plate and "foot" not in table:
+                table["foot"] = (labels.copy(), first, m.copy())
+            if kind == SUPPORT and plate and "support_foot" not in table:
+                k2 = (mask > 0)
+                table["support_foot"] = (np.where(k2, labels, 0), first, k2)
+            k = full & (z >= top)
+            top[k], under[k], body[k] = z, kind, labels[k] + first
+            by[k] = mine[k] if kind == MODEL else cv2.dilate(mine, np.ones((31, 31), np.uint8))[k]
+        if index == order[0]:
+            table["brim_mask"] = frame.mask([p for _, p in here if p.kind == BRIM])
+            k = (table["brim_mask"] > 0) & (top == 0)
+            top[k], under[k], body[k] = z, BRIM, 0
+            first_layer(here, frame, table, types, hotend)
+
+    table["base"], table["rest"], table["joins"] = base, rest, joins
+    judge(config, table, fails, frame, groups, bits, contact, side, thin, spans, paths, primes,
+          types, prime, hotend, same)
+    return fails, table, frame
+
+
+def bridges(model, frame, held, away, bridged, spans, z):
+    """Mark the lines that cross the air in a straight run from what holds them to what holds them, and list
+    how far each goes."""
+    near = 1.0  # mm: two lines, so that a wall hanging off an edge still anchors the infill inside it
+    chains, last = [], None
+    for p in model:
+        if last is not None and p.chain == last.chain and np.allclose(p.pts[0], last.pts[-1], atol=0.002):
+            chains[-1].append(p)
+        else:
+            chains.append([p])
+        last = p
+    for chain in chains:
+        pts = np.concatenate([p.pts for p in chain])
+        step = np.hypot(*np.diff(pts, axis=0).T)
+        keep = np.r_[True, step > 1e-4]
+        pts = pts[keep]
+        if len(pts) < 2:
+            continue
+        along = np.r_[0, np.cumsum(np.hypot(*np.diff(pts, axis=0).T))]
+        t = np.arange(0, along[-1] + 0.1, 0.2)
+        x, y = np.interp(t, along, pts[:, 0]), np.interp(t, along, pts[:, 1])
+        px = np.clip(np.rint((x - frame.x0) / PX).astype(int), 0, frame.w - 1)
+        py = np.clip(np.rint((y - frame.y0) / PX).astype(int), 0, frame.h - 1)
+        free = away[py, px] > near
+        if not free.any():
+            continue
+        edge = np.flatnonzero(np.diff(np.r_[False, free, False].astype(int)))
+        for a, b in zip(edge[::2], edge[1::2]):
+            # A line that starts or stops out there hangs from one end only.
+            if a == 0 or b == len(t):
+                continue
+            cx, cy = x[b - 1] - x[a], y[b - 1] - y[a]
+            chord = math.hypot(cx, cy)
+            if chord < 0.9 * (b - 1 - a) * 0.2:
+                continue
+            if chord and np.abs((x[a:b] - x[a]) * cy - (y[a:b] - y[a]) * cx).max() / chord > 0.6:
+                continue
+            q = np.stack([px[a:b], py[a:b]], 1).astype(np.int32)
+            cv2.polylines(bridged, [q], False, 1, max(1, round(chain[0].width / PX)))
+            c = (a + b) // 2
+            spans.append((chord + 2 * near, float(x[c]), float(y[c]), z))
+
+
+def first_layer(here, frame, table, types, hotend):
+    """List the first layer's separate patches in print order, each as its own hotend lays it."""
+    laid = np.zeros((frame.h, frame.w), np.uint8)
+    run, runs = [], []
+    for number, p in here:
+        if run and p.tool != run[-1][1].tool:
+            runs.append(run)
+            run = []
+        run.append((number, p))
+    runs.append(run)
+    for run in runs:
+        mask = cv2.dilate(frame.mask([p for _, p in run]), np.ones((3, 3), np.uint8))
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        info = {}
+        for number, p in run:
+            px, py = np.rint((p.pts[0] - (frame.x0, frame.y0)) / PX).astype(int)
+            k = int(labels[min(py, frame.h - 1), min(px, frame.w - 1)])
+            v = info.setdefault(k, [number, set(), 0.0])
+            v[1].add(p.feature)
+            v[2] = max(v[2], p.speed)
+        real = frame.mask([p for _, p in run])
+        for k, (number, features, speed) in info.items():
+            x, y, w, h, _ = stats[k]
+            cut = (labels[y:y + h, x:x + w] == k)
+            area = float((cut & (real[y:y + h, x:x + w] > 0)).sum()) * PX * PX
+            around = cv2.dilate(np.pad(cut, 5).astype(np.uint8), np.ones((7, 7), np.uint8))
+            ys, xs = slice(max(0, y - 5), y + h + 5), slice(max(0, x - 5), x + w + 5)
+            beside = laid[ys, xs]
+            joins = bool((beside & around[:beside.shape[0], :beside.shape[1]]).any())
+            d = cv2.distanceTransform(np.pad(cut, 1).astype(np.uint8), cv2.DIST_L2, 3)
+            my, mx = np.unravel_index(int(d.argmax()), d.shape)
+            table["patches"].append(dict(order=number, tool=run[0][1].tool, area=area, box=(x, y, w, h),
+                                         mid=frame.at(x + mx - 1, y + my - 1), what=sorted(features),
+                                         speed=speed, joins=joins, wide=2 * float(d.max()) * PX))
+        laid |= mask
+    table["patches"].sort(key=lambda v: v["order"])
+    for n, v in enumerate(table["patches"], 1):
+        v["n"] = n
+
+
+def before_joining(table, bits, fail, frame, brim_labels):
+    """Fail each part of a piece that stands alone on too weak a foot until a later layer joins it to the rest.
+    Leave out a part with under 100 mm2 in all its layers, which is too small to catch the nozzle."""
+    if "foot" not in table:
+        return
+    labels, first, mask = table["foot"]
+    plate = np.where(mask > 0, labels + first, 0)
+    groups, part, todo, links = {}, {}, {}, {}
+    for g, kind, index, z, (x, y, w, h), a in bits:
+        if kind == MODEL:
+            todo.setdefault(index, []).append((g, z, (x, y, x + w, y + h, z), a))
+    for index, a, b in table["joins"]:
+        links.setdefault(index, []).append((a, b))
+
+    def find(g):
+        while groups.setdefault(g, g) != g:
+            g = groups[g]
+        return g
+
+    def judge_part(v, z):
+        foot, on = np.isin(plate, v["ids"]), "the plate"
+        if not foot.any():
+            foot, on = np.isin(table["rest"], v["ids"]), "support"
+        if not foot.any():
+            return
+        own = float(foot.sum()) * PX * PX
+        near = np.unique(brim_labels[cv2.dilate(foot.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0])
+        if on == "the plate" and near.any():
+            foot = foot | np.isin(brim_labels, near[near > 0])
+        ys, xs = np.nonzero(foot)
+        mid = xs.mean(), ys.mean()
+        reach = max(math.hypot(max(abs(b[0] - mid[0]), abs(b[2] - mid[0])) * PX,
+                               max(abs(b[1] - mid[1]), abs(b[3] - mid[1])) * PX, b[4] - v["low"]) for b in v["boxes"])
+        pull = hold(foot, mid, reach)
+        if pull > limit("hold"):
+            fail("hold", f"part of a piece stands alone on {own:.1f} mm2 of {on} from z {v['low']:.2f} until it joins the "
+                 f"rest at z {z:.2f}, reaching {reach:.0f} mm: a 1 N push pulls {pull:.1f} MPa at its foot's edge, past "
+                 f"{limit('hold')}", (*frame.at(*mid), v["low"]), max(14, 2.2 * reach))
+
+    for index in sorted(todo):
+        for a, b in links.get(index, ()):
+            a, b = find(a), find(b)
+            if a == b:
+                continue
+            v, w = part.pop(a, None), part.pop(b, None)
+            if v and w and min(v["size"], w["size"]) >= 100:
+                judge_part(v, todo[index][0][1])
+                judge_part(w, todo[index][0][1])
+            groups[a] = b
+            both = [u for u in (v, w) if u]
+            if both:
+                part[b] = dict(ids=sum((u["ids"] for u in both), []), boxes=sum((u["boxes"] for u in both), []),
+                               size=sum(u["size"] for u in both), low=min(u["low"] for u in both))
+        for g, z, box, a in todo[index]:
+            v = part.setdefault(find(g), dict(ids=[], boxes=[], size=0.0, low=z))
+            v["ids"].append(g)
+            v["boxes"].append(box)
+            v["size"] += a
+
+
+def judge(config, table, fails, frame, groups, bits, contact, side, thin, spans, paths, primes, types, prime,
+          hotend, same):
+    """Turn the measurements into failures."""
+    def fail(check, text, place=None, size=20, twin=None):
+        if twin and (first := next((f for f in fails if f[0] == check and f"{twin} " in f[1].replace("'", " ")), None)):
+            first[4].append(twin)
+            return
+        fails.append((check, text, place, size, []))
+
+    # Air: the worst places, one line for each cluster
+    left = sorted(table["air"], reverse=True)
+    while left:
+        a, X, Y, z, gap, below, alone, reach, tool, box = left[0]
+        near = [v for v in left if abs(v[3] - z) < 1.0 and math.hypot(v[1] - X, v[2] - Y) < 15]
+        left = [v for v in left if v not in near]
+        what = {0: "the plate", MODEL: "the piece", SUPPORT: "support"}[int(below)]
+        how = "touches nothing under or beside it" if alone else f"reaches {reach:.1f} mm past what holds it"
+        fail("air", f"starts in mid-air: {sum(v[0] for v in near):.0f} mm2 in {len(near)} spot(s), the largest "
+             f"{a:.0f} mm2, filament {tool + 1}; it {how}, {gap:.2f} mm above {what}", (X, Y, z),
+             max(12, 1.6 * max(box[2:]) * PX))
+
+    # Bridges
+    left = sorted(spans, reverse=True)
+    table["longest_bridge"] = left[0] if left else None
+    left = [v for v in left if v[0] > limit("bridge")]
+    while left:
+        length, X, Y, z = left[0]
+        near = [v for v in left if abs(v[3] - z) < 1.0 and math.hypot(v[1] - X, v[2] - Y) < 25]
+        left = [v for v in left if v not in near]
+        fail("bridge", f"bridge of {length:.1f} mm, {len(near)} line(s) past {limit('bridge'):.0f} mm",
+             (X, Y, z), length * 1.6)
+
+    # What holds each piece and each support on the plate
+    bodies = {}
+    for g, kind, index, z, (x, y, w, h), a in bits:
+        v = bodies.setdefault(groups.find(g), dict(kind=kind, low=z, high=z, boxes=[], volume=0.0))
+        v["low"], v["high"], v["volume"] = min(v["low"], z), max(v["high"], z), v["volume"] + a
+        v["boxes"].append((x, y, x + w, y + h, z))
+    brim = table["brim_mask"]
+    for name, kind in (("foot", MODEL), ("support_foot", SUPPORT)):
+        if name not in table:
+            continue
+        labels, first, mask = table[name]
+        roots = {}
+        for k in range(1, int(labels.max()) + 1):
+            roots.setdefault(groups.find(first + k), []).append(k)
+        for root, ks in roots.items():
+            bodies[root]["foot"] = np.isin(labels, ks) & (mask > 0)
+    base = table["base"]
+    for g in np.unique(base[base > 0]):
+        v = bodies[groups.find(int(g))]
+        v["foot"] = v.get("foot", np.zeros(base.shape, bool)) | (base == g)
+    rest = table["rest"]
+    for g in np.unique(rest[rest > 0]):
+        v = bodies[groups.find(int(g))]
+        if "foot" not in v or v.get("rests"):
+            v["foot"], v["rests"] = v.get("foot", np.zeros(rest.shape, bool)) | (rest == g), True
+    pieces = [v for v in bodies.values() if v["kind"] == MODEL and v["volume"] > 5]
+    supports = [v for v in bodies.values() if v["kind"] == SUPPORT and v["volume"] > 5]
+    n_brim, brim_labels = cv2.connectedComponents(brim, connectivity=8)
+    for name, group in (("piece", pieces), ("support", supports)):
+        group.sort(key=lambda v: -v["volume"])
+        for n, v in enumerate(group, 1):
+            boxes = np.array([b[:4] for b in v["boxes"]])
+            x0, y0, x1, y1 = boxes[:, 0].min(), boxes[:, 1].min(), boxes[:, 2].max(), boxes[:, 3].max()
+            twin = next((r for r in table["pieces"] if r["name"].startswith(name) and not r["like"]
+                         and abs(r["volume"] - v["volume"]) < 0.01 * v["volume"] and r["high"] == v["high"]
+                         and abs((r["box"][2] - r["box"][0]) - (x1 - x0) * PX) < 0.3
+                         and abs((r["box"][3] - r["box"][1]) - (y1 - y0) * PX) < 0.3), None)
+            row = dict(name=f"{name} {n}", like=twin and twin["name"], volume=v["volume"],
+                       box=(*frame.at(x0, y0), *frame.at(x1, y1)), low=v["low"], high=v["high"],
+                       foot=0.0, brim=0.0, stress=None, joined=0.0)
+            table["pieces"].append(row)
+            if "foot" not in v:
+                continue
+            foot = v["foot"]
+            row["foot"] = float(foot.sum()) * PX * PX
+            if n_brim > 1 and name == "piece":
+                touching = cv2.dilate(foot.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+                near = [k for k in np.unique(brim_labels[touching]) if k]
+                if near:
+                    edge = touching & ~foot & (brim > 0)
+                    row["joined"] = float(edge.sum()) * PX
+                    ring = np.isin(brim_labels, near)
+                    row["brim"] = float((ring & ~foot).sum()) * PX * PX
+                    foot = foot | ring
+            ys, xs = np.nonzero(foot)
+            mid = (xs.mean(), ys.mean())
+            reach = max(math.hypot(max(abs(b[0] - mid[0]), abs(b[2] - mid[0])) * PX,
+                                   max(abs(b[1] - mid[1]), abs(b[3] - mid[1])) * PX, b[4]) for b in v["boxes"])
+            row["reach"], row["stress"] = reach, hold(foot, mid, reach)
+            fx0, fx1, fy0, fy1 = xs.min(), xs.max(), ys.min(), ys.max()
+            row["foot_at"] = frame.at((fx0 + fx1) / 2, (fy0 + fy1) / 2)
+            if name == "support" and v["low"] < 0.35 and row["foot"] < limit("support_patch"):
+                fail("patch", f"{row['name']} stands alone on {row['foot']:.0f} mm2, under "
+                     f"{limit('support_patch'):.0f}", (*row["foot_at"], 0.2),
+                     max(14, 1.8 * max(fx1 - fx0, fy1 - fy0) * PX), row["like"])
+            if row["stress"] > limit("hold"):
+                fail("hold", f"{row['name']} stands on {row['foot']:.0f} mm2{' of support' if v.get('rests') else ''}"
+                     + (f" and {row['brim']:.0f} mm2 of brim" if row["brim"] else " with no brim")
+                     + f", {v['high']:.1f} mm high and reaching {reach:.0f} mm from its foot: a 1 N push pulls "
+                     f"{row['stress']:.1f} MPa at the foot's edge, past {limit('hold')}",
+                     (*row["foot_at"], v["low"]), max(14, 1.8 * max(fx1 - fx0, fy1 - fy0) * PX), row["like"])
+            if row["joined"] > limit("brim_edge") and types[paths[0].tool] != "PLA":
+                fail("brim", f"brim touches {row['joined']:.0f} mm of the edge of {row['name']}'s foot, and "
+                     f"{types[paths[0].tool]} brim must be cut off", (*row["foot_at"], 0.2),
+                     max(14, 1.8 * max(fx1 - fx0, fy1 - fy0) * PX), row["like"])
+    for row in table["pieces"]:
+        if row["name"].startswith("piece") and not row["foot"]:
+            fail("hold", f"{row['name']} stands on nothing: it starts in the air at z {row['low']:.2f}",
+                 ((row["box"][0] + row["box"][2]) / 2, (row["box"][1] + row["box"][3]) / 2, row["low"]),
+                 max(20, row["box"][2] - row["box"][0]), row["like"])
+
+    before_joining(table, bits, fail, frame, brim_labels)
+
+    # First-layer patches
+    def least(tool):
+        return limit("patch_pla" if types[tool] == "PLA" else "patch")
+
+    small = [v for v in table["patches"] if v["area"] < least(v["tool"]) and not v["joins"]]
+    for t in sorted({v["tool"] for v in small}):
+        mine = [v for v in small if v["tool"] == t]
+        v = min(mine, key=lambda v: v["area"])
+        fail("patch", f"filament {t + 1} lays {len(mine)} patch(es) under {least(t):.0f} mm2 alone on the bare "
+             "plate: " + ", ".join(f"no. {v['n']} {v['area']:.1f} mm2 at ({v['mid'][0]:.0f}, {v['mid'][1]:.0f})"
+                                   for v in mine[:8]) + (" ..." if len(mine) > 8 else ""), (*v["mid"], 0.2), 15)
+
+    # Priming: the first use of each filament on the piece
+    seen = set()
+    for number, tool, volume in primes:
+        p = paths[number]
+        table["primes"].append((number, tool, volume, p.z, p.feature))
+        want = prime[tool] if tool < len(prime) else prime[0]
+        if tool in seen:
+            continue
+        seen.add(tool)
+        aux = tool < len(hotend) and hotend[tool] == 2
+        # The start code's load line is all that a one-filament print on the main hotend gets, and it is enough.
+        if (aux or len(table["primes"]) > 1) and volume < want:
+            fail("prime", f"filament {tool + 1}, on the {'auxiliary' if aux else 'main'} hotend, primes {volume:.0f} "
+                 f"mm3 before its first line on the print ({p.feature}, z {p.z}), not its filament_prime_volume of "
+                 f"{want:.0f}", (float(p.pts[0][0]), float(p.pts[0][1]), p.z), 15)
+
+    # Support of the piece's own filament
+    for (name, a, b, g), (area, _, place) in sorted(contact.items(), key=lambda v: -v[1][0]):
+        table["contacts"].append((name, a, b, g, area, place, same(a, b)))
+    close = [v for v in table["contacts"] if v[6] and v[3] < limit("own_gap") - 0.005 and v[4] >= 1]
+    if sum(v[4] for v in close) >= limit("own_area"):
+        big = close[0]
+        gaps = " to ".join(f"{g:.2f}" for g in sorted({min(v[3] for v in close), max(v[3] for v in close)}))
+        fail("own support", f"{sum(v[4] for v in close):.0f} mm2 of the piece lie {gaps} mm from support of its own material ({types[big[1]]}): it won't come "
+             "off by hand", big[5], 20)
+    for (a, b), (area, _, place) in side.items():
+        table["contacts"].append(("beside support", a, b, 0.0, area, place, same(a, b)))
+        if same(a, b) and area >= limit("own_area"):
+            fail("own support", f"support of the piece's own material ({types[a]}) touches its sides, {area:.0f} mm2",
+                 place, 20)
+
+    # Thin walls
+    if thin:
+        a, tall, X, Y, z = max(thin, key=lambda v: v[1] * min(v[0], 5))
+        fail("thin wall", f"a wall under {limit('thin')} mm thick, in no closed shell, stands {tall:.1f} mm high",
+             (X, Y, z), 20)
+
+
+# ---- Pictures
+
+
+class Lines(list):
+    """The paths, with a fast choice of those in a box."""
+
+    def __init__(self, paths):
+        super().__init__(paths)
+        self.low = np.array([p.pts.min(0) for p in paths])
+        self.high = np.array([p.pts.max(0) for p in paths])
+        self.z = np.array([p.z for p in paths])
+        self.layer = np.array([p.layer for p in paths])
+
+    def within(self, x0, y0, x1, y1, z0=-1e9, z1=1e9, layers=None):
+        k = (self.high[:, 0] > x0) & (self.low[:, 0] < x1) & (self.high[:, 1] > y0) & (self.low[:, 1] < y1) \
+            & (self.z > z0) & (self.z < z1)
+        if layers is not None:
+            k &= (self.layer >= layers[0]) & (self.layer <= layers[1])
+        return [self[i] for i in np.flatnonzero(k)]
+
+
+class View:
+    """A picture of part of the bed at a scale in pixels per mm, with y up."""
+
+    def __init__(self, x0, y0, x1, y1, most=1500, scale=None):
+        self.x0, self.y0, self.x1, self.y1 = x0, y0, x1, y1
+        self.s = scale or min(40.0, most / max(x1 - x0, y1 - y0))
+        self.w, self.h = max(1, int((x1 - x0) * self.s)), max(1, int((y1 - y0) * self.s))
+        self.img = np.full((self.h, self.w, 3), 255, np.uint8)
+
+    def px(self, pts):
+        q = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+        return np.stack([(q[:, 0] - self.x0) * self.s, (self.y1 - q[:, 1]) * self.s], 1)
+
+    def lines(self, paths, color, fill=0.86):
+        for p in paths:
+            low, high = p.pts.min(0), p.pts.max(0)
+            if high[0] < self.x0 or low[0] > self.x1 or high[1] < self.y0 or low[1] > self.y1:
+                continue
+            q = np.rint(self.px(p.pts) * 16).astype(np.int32)
+            col = color(p) if callable(color) else color
+            cv2.polylines(self.img, [q], False, col, max(1, int(p.width * self.s * fill)), cv2.LINE_AA, 4)
+
+    def text(self, words, at, color=(0, 0, 0), size=0.5):
+        x, y = (int(v) for v in self.px(at)[0])
+        for c, w in ((255, 255, 255), 4), (color, 1):
+            cv2.putText(self.img, words, (x, y), cv2.FONT_HERSHEY_SIMPLEX, size, c, w, cv2.LINE_AA)
+
+    def save(self, name, title, legend=()):
+        """Add a grid scale, a title and a legend, and write the picture."""
+        step = next(v for v in (1, 2, 5, 10, 20, 50) if v * self.s >= 60)
+        out = np.full((self.h + 34, max(self.w, 700) + 40, 3), 255, np.uint8)
+        out[34:, 40:40 + self.w] = self.img
+        for v in np.arange(math.ceil(self.x0 / step) * step, self.x1, step):
+            x = 40 + int((v - self.x0) * self.s)
+            cv2.line(out, (x, 30), (x, 36), (0, 0, 0), 1)
+            cv2.putText(out, f"{v:g}", (x + 2, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (90, 90, 90), 1, cv2.LINE_AA)
+        for v in np.arange(math.ceil(self.y0 / step) * step, self.y1, step):
+            y = 34 + int((self.y1 - v) * self.s)
+            cv2.line(out, (36, y), (42, y), (0, 0, 0), 1)
+            cv2.putText(out, f"{v:g}", (2, y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (90, 90, 90), 1, cv2.LINE_AA)
+        cv2.putText(out, title, (4, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
+        x = out.shape[1] - 8
+        for words, color in reversed(legend):
+            x -= cv2.getTextSize(words, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)[0][0]
+            cv2.putText(out, words, (x, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+            x -= 12
+        cv2.imwrite(str(name), out)
+
+
+def color_of(p):
+    """Filament color; support is lighter, brim is gray."""
+    if p.kind == BRIM:
+        return (150, 150, 150)
+    c = COLORS[p.tool % len(COLORS)]
+    return tuple(int(v + (255 - v) * 0.5) for v in c) if p.kind == SUPPORT else c
+
+
+def legend(paths):
+    out = []
+    for kind, word in ((MODEL, "piece"), (SUPPORT, "support"), (BRIM, "brim")):
+        for t in sorted({p.tool for p in paths if p.kind == kind}):
+            q = next(p for p in paths if p.kind == kind and p.tool == t)
+            out.append((f"{word}, filament {t + 1}", color_of(q)))
+    return out
+
+
+def cut(paths, axis, at, low, high, zlow, zhigh, name, title, mark=None, most=1500):
+    """Draw the cut through the print at x (axis 0) or y (axis 1) = at, as each line's own width and height."""
+    view = View(low, zlow, high, zhigh, most)
+    view.img[int(max(0, (zhigh - 0) * view.s)):] = (225, 225, 225)
+    boxes = []
+    for p in (paths.within(low, at - 1, high, at + 1, zlow - 0.5, zhigh + 0.5) if axis else
+              paths.within(at - 1, low, at + 1, high, zlow - 0.5, zhigh + 0.5)):
+        a, b = p.pts[:-1, axis], p.pts[1:, axis]
+        # A line that runs along the cut shows its whole length.
+        flat = (np.abs(a - at) < p.width / 2) & (np.abs(b - at) < p.width / 2)
+        cross = ((a - at) * (b - at) <= 0) & (a != b) & ~flat
+        o = 1 - axis
+        u0, u1 = p.pts[:-1, o], p.pts[1:, o]
+        for i in np.flatnonzero(flat):
+            boxes.append((min(u0[i], u1[i]) - p.width / 2, max(u0[i], u1[i]) + p.width / 2, p))
+        for i in np.flatnonzero(cross):
+            u = u0[i] + (at - a[i]) / (b[i] - a[i]) * (u1[i] - u0[i])
+            slant = min(4.0, math.hypot(b[i] - a[i], u1[i] - u0[i]) / abs(b[i] - a[i]))
+            boxes.append((u - p.width / 2 * slant, u + p.width / 2 * slant, p))
+    for u0, u1, p in boxes:
+        q = np.rint(view.px([(u0, p.z), (u1, p.z - p.h)])).astype(int)
+        cv2.rectangle(view.img, tuple(map(int, q[0])), tuple(map(int, q[1])), color_of(p), -1)
+        if view.s * p.h >= 5:
+            cv2.rectangle(view.img, tuple(map(int, q[0])), tuple(map(int, q[1])), (255, 255, 255), 1)
+    if mark:
+        q = np.rint(view.px([mark])[0]).astype(int)
+        cv2.circle(view.img, tuple(map(int, q)), 14, RED, 2, cv2.LINE_AA)
+    view.save(name, title, legend([b[2] for b in boxes]) if boxes else ())
+
+
+def look(paths, layers, place, size, stem):
+    """Draw one place: its layer over the layer below, and a cut along x and along y."""
+    X, Y, Z = place
+    index = min(range(len(layers)), key=lambda i: abs(layers[i][0] - Z))
+    z = layers[index][0]
+    r = size / 2
+    here = paths.within(X - r, Y - r, X + r, Y + r, layers=(index, index))
+    below = paths.within(X - r, Y - r, X + r, Y + r, z - 1.0, layers=(0, index - 1))
+    view = View(X - r, Y - r, X + r, Y + r, 1300)
+    view.lines(sorted(below, key=lambda p: p.z), (205, 205, 205), 1.0)
+    view.lines(here, color_of)
+    q = np.rint(view.px([(X, Y)])[0]).astype(int)
+    cv2.circle(view.img, tuple(map(int, q)), 14, RED, 2, cv2.LINE_AA)
+    view.save(f"{stem}-top.png", f"layer {index + 1}, z {z}, from above; gray: the 1 mm below", legend(here))
+    low, high = max(-0.5, z - r / 2), max(-0.5, z - r / 2) + max(r, 4)
+    cut(paths, 1, Y, X - r, X + r, low, high, f"{stem}-cut-y.png", f"cut at y {Y:.1f}, seen from the front", (X, Z))
+    cut(paths, 0, X, Y - r, Y + r, low, high, f"{stem}-cut-x.png", f"cut at x {X:.1f}, seen from the left", (Y, Z))
+    return [f"{stem}-{v}.png" for v in ("top", "cut-y", "cut-x")]
+
+
+def pictures(paths, layers, table, fails, out):
+    """Draw the first layers, the layers with the most over nothing, the supports, each piece and each flagged
+    place. Return [(file name, what it shows)]."""
+    made = []
+    low = np.min([p.pts.min(0) for p in paths], 0) - 3
+    high = np.max([p.pts.max(0) for p in paths], 0) + 3
+    bottom = min(p.layer for p in paths)
+    first = [p for p in paths if p.layer == bottom]
+
+    def patch_numbers(view):
+        for v in table["patches"]:
+            x, y = v["mid"]
+            if view.x0 < x < view.x1 and view.y0 < y < view.y1:
+                view.text(str(v["n"]), (x, y), RED, 0.6)
+
+    view = View(*low, *high, 1500)
+    view.lines(first, color_of)
+    patch_numbers(view)
+    view.save(out / "first-layer.png", "first layer; red: each patch's place in the print order", legend(first))
+    made.append(("first-layer.png", "whole first layer, patches numbered in print order"))
+    # Tiles large enough to see single lines
+    tile = 60.0
+    if max(high - low) > tile * 1.3:
+        nx, ny = (int(math.ceil(v / tile)) for v in high - low)
+        for j in range(ny):
+            for i in range(nx):
+                x0, y0 = low[0] + i * tile, low[1] + j * tile
+                if not any((p.pts[:, 0] > x0).any() and (p.pts[:, 0] < x0 + tile).any() and (
+                        (p.pts[:, 0] > x0) & (p.pts[:, 0] < x0 + tile) & (p.pts[:, 1] > y0)
+                        & (p.pts[:, 1] < y0 + tile)).any() for p in first):
+                    continue
+                view = View(x0, y0, x0 + tile, y0 + tile, 1300)
+                view.lines(first, color_of)
+                patch_numbers(view)
+                name = f"first-layer-x{x0:.0f}-y{y0:.0f}.png"
+                view.save(out / name, "first layer, enlarged", legend(first))
+                made.append((name, "part of the first layer, enlarged"))
+    # Layers 2 to 4, over what is below
+    by = {}
+    for p in paths:
+        by.setdefault(p.layer, []).append(p)
+    order = sorted(by)
+    for k in order[1:4]:
+        view = View(*low, *high, 1300)
+        view.lines([p for q in order if q < k for p in by[q]], (205, 205, 205), 1.0)
+        view.lines(by[k], color_of)
+        view.save(out / f"layer-{k + 1}.png", f"layer {k + 1}, z {layers[k][0]}; gray: what is below", legend(by[k]))
+        made.append((f"layer-{k + 1}.png", f"layer {k + 1} over the layers below"))
+    # Supports by filament, from above and from two sides
+    support = [p for p in paths if p.kind == SUPPORT]
+    if support:
+        view = View(*low, *high, 1500)
+        view.lines([p for p in paths if p.kind == MODEL], (215, 215, 215), 1.0)
+        view.lines(support, color_of)
+        view.save(out / "supports-top.png", "all support over the whole piece in gray", legend(support))
+        made.append(("supports-top.png", "support by filament, seen through the piece from above"))
+        zmax = max(p.z for p in paths)
+        for axis, word in ((0, "front"), (1, "side")):
+            view = View(low[axis], -1, high[axis], zmax + 1, 1500)
+            for group, col in ((MODEL, (215, 215, 215)), (SUPPORT, None)):
+                for p in paths:
+                    if p.kind == group:
+                        q = np.rint(view.px([(p.pts[:, axis].min(), p.z), (p.pts[:, axis].max(), p.z - p.h)])).astype(int)
+                        cv2.rectangle(view.img, tuple(map(int, q[0])), tuple(map(int, q[1])), col or color_of(p), -1)
+            view.save(out / f"supports-{word}.png", f"support in front of the piece in gray, from the {word}",
+                      legend(support))
+            made.append((f"supports-{word}.png", f"support by filament and height, from the {word}"))
+    # Each piece: a cut along its longer side through its foot
+    for row in table["pieces"]:
+        if not row["name"].startswith("piece") or row["like"]:
+            continue
+        x0, y0, x1, y1 = row["box"]
+        cx, cy = row.get("foot_at", ((x0 + x1) / 2, (y0 + y1) / 2))
+        axis = 1 if x1 - x0 >= y1 - y0 else 0
+        name = row["name"].replace(" ", "-") + "-cut.png"
+        a, b = (x0, x1) if axis else (y0, y1)
+        cut(paths, axis, cy if axis else cx, a - 3, b + 3, -1, row["high"] + 2, out / name,
+            f"{row['name']}: cut through its foot at {'y' if axis else 'x'} {cy if axis else cx:.1f}")
+        made.append((name, f"{row['name']}, cut lengthwise through its foot"))
+    for n, (check, text, place, size, _) in enumerate(fails, 1):
+        if place:
+            for f in look(paths, layers, place, min(60.0, size), str(out / f"fail-{n}")):
+                made.append((Path(f).name, f"FAIL {n}, {check}"))
+    return made
+
+
+# ---- Report
+
+
+def report(name, digest, text, config, layers, paths, fails, table, made):
+    """Return the report's text."""
+    out = [f"File: {name}", f"SHA-256 of its G-code: {digest}"]
+    head = text[:4000]
+    for key in ("model printing time", "total layer number", "max_z_height", "total filament weight \\[g\\]"):
+        if m := re.search(rf"; ({key}) ?: ([^;\n]+)", head):
+            out.append(f"{m[1]}: {m[2].strip()}")
+    types = config.get("filament_type", "?").split(";")
+    maps = config.get("filament_map", "1").split(",")
+    names = config.get("filament_settings_id", "").split(";")
+    for t in sorted({p.tool for p in paths}):
+        mine = {p.feature for p in paths if p.tool == t}
+        role = ", ".join(sorted({"piece" if f not in NOT_MODEL else f.lower() for f in mine}))
+        out.append(f"Filament {t + 1}: {types[t] if t < len(types) else '?'}, "
+                   f"{names[t].strip(chr(34)) if t < len(names) else ''}, "
+                   f"{'auxiliary' if t < len(maps) and maps[t] == '2' else 'main'} hotend, prints {role}")
+    out.append("Settings: " + ", ".join(f"{k} {config[k]}" for k in (
+        "curr_bed_type", "layer_height", "wall_loops", "sparse_infill_density", "enable_support", "support_type",
+        "support_top_z_distance", "support_bottom_z_distance", "support_object_xy_distance", "brim_type",
+        "brim_object_gap", "initial_layer_speed", "nozzle_temperature_initial_layer", "textured_plate_temp_initial_layer",
+        "close_fan_the_first_x_layers", "fan_max_speed") if k in config))
+    out.append("")
+    if fails:
+        out.append(f"RESULT: FAIL, {len(fails)} failure(s)")
+        for n, (check, words, place, size, twins) in enumerate(fails, 1):
+            words += f"; the same on {len(twins)} more like it" if twins else ""
+            where = f" [x {place[0]:.1f}, y {place[1]:.1f}, z {place[2]:.2f}; fail-{n}-*.png]" if place else ""
+            out.append(f"FAIL {n} {check}: {words}{where}")
+    else:
+        out.append("RESULT: no check failed. This says nothing about what the checks can't see.")
+    out += ["", "Pieces and supports, largest first:"]
+    for row in table["pieces"][:60]:
+        x0, y0, x1, y1 = row["box"]
+        out.append(f"  {row['name']}{' (like ' + row['like'] + ')' if row['like'] else ''}: x {x0:.0f} to {x1:.0f}, y {y0:.0f} to {y1:.0f}, z {row['low']:.2f} to "
+                   f"{row['high']:.2f}; stands on {row['foot']:.0f} mm2"
+                   + (f", brim {row['brim']:.0f} mm2 joined along {row['joined']:.0f} mm" if row["brim"] else "")
+                   + (f"; {row['stress']:.2f} MPa per N of push" if row["stress"] is not None else ""))
+    if len(table["pieces"]) > 60:
+        out.append(f"  ... {len(table['pieces']) - 60} more")
+    out += ["", "First layer's patches in print order (filament; mm2; widest mm; mm/s; what):"]
+    for v in table["patches"][:40]:
+        out.append(f"  {v['n']}: filament {v['tool'] + 1}; {v['area']:.1f}; {v['wide']:.1f}; {v['speed']:.0f}; "
+                   f"{', '.join(v['what'])}; at ({v['mid'][0]:.0f}, {v['mid'][1]:.0f})"
+                   + ("; against an earlier patch" if v["joins"] else ""))
+    if len(table["patches"]) > 40:
+        out.append(f"  ... {len(table['patches']) - 40} more")
+    out += ["", "Priming before each filament's lines on the print, after a load:"]
+    seen = {}
+    for number, tool, volume, z, feature in table["primes"]:
+        seen.setdefault(tool, []).append((volume, z, feature))
+    for tool, v in sorted(seen.items()):
+        least = min(v)
+        out.append(f"  filament {tool + 1}: {len(v)} load(s); first {v[0][0]:.0f} mm3 then {v[0][2]} at z {v[0][1]}; "
+                   f"least {least[0]:.0f} mm3 at z {least[1]}")
+    out += ["", "Where the piece and support meet (piece or support filament on what; gap mm; mm2):"]
+    for where, a, b, g, area, place, own in sorted(table["contacts"], key=lambda v: -v[4])[:20]:
+        out.append(f"  {where}: filament {a + 1} and {b + 1}{', the same material' if own else ''}; gap {g:.2f}; "
+                   f"{area:.0f}; e.g. ({place[0]:.0f}, {place[1]:.0f}, {place[2]:.2f})")
+    if not table["contacts"]:
+        out.append("  nowhere")
+    n, most = table["specks"]
+    out += ["", f"Smaller starts in the air that passed, up to {limit('air_area'):.0f} mm2 alone or "
+            f"{limit('ledge_area'):.0f} mm2 at an edge: {n}" + (f", the largest {most:.1f} mm2" if n else "")]
+    if table["longest_bridge"]:
+        length, X, Y, z = table["longest_bridge"]
+        out.append(f"Longest bridge: {length:.1f} mm at ({X:.0f}, {Y:.0f}, {z:.2f})")
+    out += ["", "Limits:"] + [f"  {k} {v}: {why}" for k, (v, why) in LIMITS.items()]
+    out += ["", "Pictures:"] + [f"  {f}: {what}" for f, what in made]
+    return "\n".join(out)
+
+
+def main():
+    ask = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ask.add_argument("file")
+    ask.add_argument("--out")
+    ask.add_argument("--look")
+    ask.add_argument("--size", type=float, default=20)
+    args = ask.parse_args()
+    file = Path(args.file)
+    if not file.is_file():
+        sys.exit(f"FAIL: no file {file}")
+    stem = re.sub(r"(\.gcode)?\.3mf$|\.gcode$", "", file.name)
+    base = Path(args.out) if args.out else file.parent / f"{stem}-review"
+    plates = read_gcode(file)
+    if not plates:
+        sys.exit(f"FAIL: {file} holds no G-code. Slice it first.")
+    if args.look:
+        X, Y, Z = map(float, args.look.split(","))
+        config, layers, paths, primes = parse(next(iter(plates.values())))
+        base.mkdir(parents=True, exist_ok=True)
+        print("\n".join(look(Lines(paths), layers, (X, Y, Z), args.size, str(base / f"look-{X:g}-{Y:g}-{Z:g}"))))
+        return
+    if base.exists():
+        # Remove only a folder that this script made.
+        if not (base / "report.txt").exists() and any(base.iterdir()):
+            sys.exit(f"FAIL: {base} holds other files")
+        shutil.rmtree(base)
+    failed = False
+    for plate, text in plates.items():
+        out = base if len(plates) == 1 else base / plate
+        out.mkdir(parents=True)
+        config, layers, paths, primes = parse(text)
+        fails, table, frame = analyze(config, layers, paths, primes)
+        paths = Lines(paths)
+        made = pictures(paths, layers, table, fails, out)
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        words = report(f"{file}{'' if len(plates) == 1 else ', ' + plate}", digest, text, config, layers, paths, fails,
+                       table, made)
+        (out / "report.txt").write_text(words + "\n")
+        print(words + f"\n\nIn {out}/")
+        failed |= bool(fails)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

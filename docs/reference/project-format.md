@@ -36,9 +36,18 @@ projects/<project>/
   <model>.json                    optional parameter sets for that model
   <model>.slice.json              optional Bambu Studio process overrides for just slice, and
                                   other CLI options in its "cli" list
+  slice.sh                        optional: each model's whole slice sequence, when any model
+                                  needs more than just slice
   reference/<topic>.md            research and design studies for this project only
 ```
 
+- `slice.sh <model> [set]` runs from eitri's root. Per model it runs `just slice` with that
+  model's filament, colour and preset, then the steps `just slice` can't carry: height ranges and
+  a variable layer height profile through `tools/reslice`, and any modifier script in
+  `reference/`. Each step works on `out/<model>/<stem>.project.3mf`, and `tools/reslice`, the
+  last step, slices it and writes the print file `<stem>.gcode.3mf` from it. When a project has
+  one, slice its models only through it, since a plain `just slice` drops those steps.
+  `projects/planters/slice.sh` is an example.
 - General research stays in `docs/reference/`. Build outputs go to `out/<model>/`, which git
   ignores.
 - `just verify <model> [set]` finds the model as the one `projects/*/<model>.scad`, and fails when
@@ -54,8 +63,6 @@ projects/<project>/
   as in the set `slop-0.15`. The recipes refuse a model or set name that breaks this (`justfile`).
 - A set name can't hold a minus sign, so a negative number takes an `m` prefix, as in
   `fit-m0.05`.
-- A set can't be named `print` or end in `-print`, since `just slice` writes
-  `<model>[-<set>]-print.3mf` (`justfile`).
 - No dates in file names.
 
 ## Brief

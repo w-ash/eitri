@@ -1,0 +1,457 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.15"
+# dependencies = ["numpy>=2.5.5", "opencv-python-headless>=5.1.0.95"]
+# ///
+"""Report what a print does over time: hotend changes, cooling, travel and small features.
+
+Usage: tools/print-flow FILE [--json] [--rows N]        FILE is a .gcode.3mf, .3mf or .gcode
+It reads Bambu Studio G-code with relative extrusion and gives facts, each with its limit and the
+limit's source, or the word "judgment". It exits 0 unless it can't read the file. tools/review-print
+gives the pass or fail. Coordinates are bed millimeters, L is a layer, F a filament counted from 1.
+"""
+import argparse
+import json
+import math
+import re
+import sys
+import zipfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+PX = 0.1  # mm per pixel of the maps; islands less than about 0.2 mm apart count as one
+LOW = 0.1  # judgment: mm over plastic; a lower travel is not lifted
+ALONE = 10  # judgment: layers; an island that joins another sooner is not listed
+SMALL = 10.0  # judgment: mm of line in one island on one layer
+SHORT = 1.0  # judgment: mm; a line this short is mostly pressure change
+FAR = 1.5  # judgment: times the median; a trip longer than this is an outlier
+OFF_PIECE = ("Prime tower", "Skirt", "Brim", "Custom")
+WORDS = re.compile(r"([XYZEFIJ])(-?\d*\.?\d+)")
+
+
+# ---- Reading and timing
+
+
+def read_gcode(name):
+    """Return {plate name: text of its G-code}."""
+    if zipfile.is_zipfile(name):
+        with zipfile.ZipFile(name) as z:
+            plates = sorted(n for n in z.namelist() if re.fullmatch(r"Metadata/plate_\d+\.gcode", n))
+            return {Path(n).stem: z.read(n).decode(errors="ignore") for n in plates}
+    return {"plate_1": Path(name).read_text(errors="ignore")}
+
+
+def parse(text):
+    """Return the settings, the layers as [(z, height)], the moves as columns, and the events as
+    (move number, kind, value)."""
+    config = dict(re.findall(r"^; ([a-z0-9_]+) = (.*)$", text, re.M))
+    layers, rows, events, features = [(0.0, 0.0)], [], [], {"Custom": 0}
+    x = y = z = 0.0
+    speed, accel, width, tool, feature, path, drawing = 1000.0, 10000.0, 0.42, 0, 0, 0, False
+    count = len(config.get("filament_type", "PLA").split(";"))
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        c = line[0]
+        if c == "G" and line[1:3] in ("0 ", "1 ", "2 ", "3 "):
+            d = {k: float(v) for k, v in WORDS.findall(line.split(";", 1)[0])}
+            nx, ny, nz, e = d.get("X", x), d.get("Y", y), d.get("Z", z), d.get("E", 0.0)
+            speed = d["F"] / 60 if d.get("F") else speed
+            points = [(nx, ny)]
+            length = math.hypot(nx - x, ny - y)
+            if line[1] in "23":
+                i, j = d.get("I", 0.0), d.get("J", 0.0)
+                r = math.hypot(i, j)
+                if "X" not in d and "Y" not in d:  # a spiral lift is one full turn
+                    length = 2 * math.pi * r
+                elif r:
+                    a, b = math.atan2(-j, -i), math.atan2(ny - y - j, nx - x - i)
+                    turn = (b - a) % (2 * math.pi) if line[1] == "3" else -((a - b) % (2 * math.pi))
+                    n = max(2, int(abs(turn) * r / 0.5))
+                    points = [(x + i + r * math.cos(a + turn * k / n), y + j + r * math.sin(a + turn * k / n))
+                              for k in range(1, n)] + points
+                    length = abs(turn) * r
+            now = e > 0 and length > 0
+            path += now and not drawing
+            drawing = now
+            n = len(points)
+            for k, (px, py) in enumerate(points, 1):
+                z1 = z + (nz - z) / (n - k + 1)
+                rows.append((x, y, z, px, py, z1, e / n, length / n, speed, accel, width, len(layers) - 1,
+                             tool, feature, path))
+                x, y, z = px, py, z1
+        elif c == ";":
+            if line.startswith("; FEATURE:"):
+                feature, drawing = features.setdefault(line[10:].strip(), len(features)), False
+            elif line.startswith("; LINE_WIDTH:"):
+                width = float(line[13:])
+            elif line.startswith("; Z_HEIGHT:"):
+                layers.append((float(line[11:]), 0.2))
+            elif line.startswith("; LAYER_HEIGHT:") and rows and rows[-1][11] != len(layers) - 1:
+                layers[-1] = (layers[-1][0], float(line[15:]))
+            elif line.startswith("; MACHINE_END_GCODE_START"):
+                break
+        elif c == "M":
+            if line.startswith("M204 S"):
+                accel = float(re.match(r"[\d.]+", line[6:])[0])
+            elif m := re.match(r"M10[49] (?:T(\d) )?S(\d+)", line):
+                events.append((len(rows), "heat", (m[1] and int(m[1]), int(m[2]))))
+            elif m := re.match(r"M400 ([SP])(\d+)", line):
+                events.append((len(rows), "wait", int(m[2]) / (1 if m[1] == "S" else 1000)))
+            elif line.startswith("M82"):
+                sys.exit("FAIL: absolute extrusion (M82), which this script can't read")
+        elif c == "T" and (m := re.match(r"T(\d+)\b", line)) and int(m[1]) < count:
+            if int(m[1]) != tool:
+                events.append((len(rows), "tool", (tool, int(m[1]), len(layers) - 1)))
+            tool, drawing = int(m[1]), False
+    if len(layers) == 1 or not rows:
+        sys.exit("FAIL: no printed layers found")
+    names = "x0 y0 z0 x1 y1 z1 e n speed accel width layer tool feature path".split()
+    moves = {k: np.array(v, np.int32 if k in names[-4:] else float) for k, v in zip(names, zip(*rows))}
+    off = [n for f, n in features.items() if f in OFF_PIECE]
+    moves["line"] = (moves["e"] > 0) & (moves["n"] > 0) & (moves["layer"] > 0)
+    moves["part"] = moves["line"] & ~np.isin(moves["feature"], off)
+    moves["tower"] = moves["line"] & (moves["feature"] == features.get("Prime tower", -1))
+    moves["shift"] = np.hypot(moves["x1"] - moves["x0"], moves["y1"] - moves["y0"])  # 0 for a spiral lift
+    return config, layers, moves, events
+
+
+def values(config, key, count, default):
+    """Return a setting's number for each filament or hotend."""
+    found = [float(v) if re.fullmatch(r"-?[\d.]+", v) else default
+             for v in re.split(r"[,;]", config.get(key, ""))]
+    return (found + [found[-1] if key in config else default] * count)[:max(count, len(found))]
+
+
+def durations(moves, jerk, z_speed):
+    """Return each move's seconds, with acceleration, and with jerk at the corners as the firmware plans it."""
+    n, dz, e = moves["n"], np.abs(moves["z1"] - moves["z0"]), np.abs(moves["e"])
+    speed = moves["speed"]
+    t = np.where(n > 0, 0, np.maximum(dz / np.minimum(speed, z_speed), e / speed))
+    go = np.nonzero(n > 0)[0]
+    v, length, a = speed[go], n[go], np.maximum(moves["accel"][go], 250)
+    ux, uy = ((moves[k + "1"][go] - moves[k + "0"][go]) / length for k in "xy")
+    slow = np.minimum(v[1:], v[:-1])
+    turn = np.maximum(np.abs(np.diff(ux)), np.abs(np.diff(uy))) * slow
+    corner = np.where(np.diff(go) == 1, slow * np.minimum(1, jerk / np.maximum(turn, 1e-9)), 0)
+    corner = [0.0, *corner.tolist(), 0.0]
+    gain = (2 * a * length).tolist()
+    for k in range(len(gain) - 1, -1, -1):
+        corner[k] = min(corner[k], math.sqrt(corner[k + 1] ** 2 + gain[k]))
+    for k, g in enumerate(gain):
+        corner[k + 1] = min(corner[k + 1], math.sqrt(corner[k] ** 2 + g))
+    v0, v1 = np.array(corner[:-1]), np.array(corner[1:])
+    peak = np.minimum(v, np.sqrt(a * length + (v0 ** 2 + v1 ** 2) / 2))
+    cruise = np.maximum(length - (2 * peak ** 2 - v0 ** 2 - v1 ** 2) / (2 * a), 0)
+    t[go] = (2 * peak - v0 - v1) / a + cruise / np.maximum(peak, 0.1)
+    return t
+
+
+# ---- Hotend changes
+
+
+def changes(config, moves, events, count):
+    """Return a row for each filament change after the first layer starts."""
+    slot = [int(v) - 1 for v in values(config, "filament_map", count, 1)]
+    physical = [int(v) for v in values(config, "physical_extruder_map", max(slot) + 1, 0)]
+    # M104 T counts physical hotends, not filaments: physical_extruder_map turns one into the other.
+    hotend = [physical[s] for s in slot]
+    warm, cool = (values(config, f"hotend_{k}_rate", 1, 0)[0] for k in ("heating", "cooling"))
+    full, wide = (values(config, k, count, d) for k, d in (("nozzle_temperature", 0), ("filament_diameter", 1.75)))
+    part, start, end = np.nonzero(moves["part"])[0], moves["start"], moves["end"]
+    heats, rows, current = {}, [], hotend[0]
+    for i, kind, value in events:
+        now = float(end[i - 1]) if i else 0.0
+        if kind == "heat":
+            heats.setdefault(current if value[0] is None else value[0], []).append((now, value[1]))
+        if kind != "tool":
+            continue
+        old, new, layer = value
+        current, k = hotend[new], int(np.searchsorted(part, i))
+        if not layer or k == len(part):
+            continue
+        first = int(part[k])
+        tower = i + np.nonzero(moves["tower"][i:first])[0]
+        leave = int(tower[-1]) + 1 if len(tower) else i
+        row = {"layer": int(moves["layer"][first]), "to": new + 1, "same_hotend": hotend[old] == hotend[new],
+               "primed_mm3": float(moves["e"][tower].sum() * math.pi * wide[new] ** 2 / 4),
+               "trip_mm": float(moves["shift"][leave:first].sum()), "trip_s": float(start[first] - end[leave - 1])}
+        log = heats.get(current, [])
+        if not row["same_hotend"] and len(log) > 1 and log[-1][1] > log[-2][1] and warm:
+            # The idle hotend cools from its printing temperature until the preheat, then heats.
+            low = max(log[-2][1], full[new] - cool * (log[-1][0] - log[-2][0]), 25)
+            ready = float(start[tower[0] if len(tower) else first]) - log[-1][0]
+            row |= {"lead_s": now - log[-1][0], "preheat_c": log[-1][1],
+                    "reached_c": min(log[-1][1], low + warm * ready)}
+        rows.append(row)
+    return rows
+
+
+# ---- Layers
+
+
+class Chains:
+    """Islands followed from layer to layer. Where islands join, the largest one goes on."""
+
+    def __init__(self):
+        self.all, self.last, self.now = [], None, []
+
+    def add(self, layer, mask, place):
+        """Find one layer's islands. Return their labels and each one's row, which holds its area and middle."""
+        n, labels, stats, middles = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        chains, joins = [None] * n, []
+        if self.last is not None:
+            both = (labels > 0) & (self.last > 0)
+            keys, over = np.unique(labels[both].astype(np.int64) << 32 | self.last[both], return_counts=True)
+            heir = {}
+            for v, c, p in zip(over.tolist(), (keys >> 32).tolist(), (keys & 0xffffffff).tolist()):
+                heir[p] = max(heir.get(p, (0, 0)), (v, c))
+            joins = [(self.now[p], c) for p, (_, c) in heir.items()]
+            for old, c in joins:
+                if chains[c] is None or old["size"] > chains[c]["size"]:
+                    chains[c] = old
+        for old, c in joins:
+            if old is not chains[c]:
+                old["joins"] = layer
+        for c in range(1, n):
+            if chains[c] is None:
+                chains[c] = {"size": 0.0, "joins": None, "rows": {}}
+                self.all.append(chains[c])
+            area = float(stats[c][4]) * PX * PX
+            chains[c]["size"] += area
+            chains[c]["rows"][layer] = {"mm2": area, "at": place(middles[c])}
+        self.last, self.now = labels, chains
+        return labels, [c and c["rows"][layer] for c in chains]
+
+
+def walk(layers, moves, count):
+    """Go up the layers. Return the islands of the whole piece and of each filament, and the travel."""
+    part, tool, start, end, shift = (moves[k] for k in ("part", "tool", "start", "end", "shift"))
+    (x0, x1), (y0, y1) = ([f(moves[a + b][part]) for b, f in (("0", np.min), ("1", np.max))] for a in "xy")
+    x0, y0 = x0 - 5, y0 - 5
+    w, h = int((x1 + 5 - x0) / PX), int((y1 + 5 - y0) / PX)
+    pixel = lambda x, y: (np.clip(((y - y0) / PX).astype(int), 0, h - 1), np.clip(((x - x0) / PX).astype(int), 0, w - 1))
+    place = lambda c: (round(float(c[0] * PX + x0), 1), round(float(c[1] * PX + y0), 1))
+    tops = np.array([z for z, _ in layers])
+    under = np.zeros((h, w), np.int32)  # the last move that laid plastic at each pixel, or 0
+    whole, own, travel = Chains(), [Chains() for _ in range(count)], []
+    back = np.r_[False, (moves["e"][1:] < 0) & (moves["e"][:-1] >= 0)] & ~moves["changing"]
+    bounds = np.searchsorted(moves["layer"], range(len(layers) + 1))
+    for layer in range(1, len(layers)):
+        ids = np.arange(bounds[layer], bounds[layer + 1])
+        lay, pull, z = ids[part[ids]], ids[back[ids]], tops[layer]
+        now = np.zeros((h, w), np.int32)  # the same for this layer
+        a, b = (np.rint((np.stack([moves["x" + k][lay] - x0, moves["y" + k][lay] - y0], 1) / PX - 0.5) * 16)
+                .astype(int).tolist() for k in "01")
+        thick = np.maximum(1, np.rint(moves["width"][lay] / PX)).astype(int).tolist()
+        for k, p, q, t in zip(lay.tolist(), a, b, thick):
+            cv2.line(now, p, q, k, t, cv2.LINE_8, 4)
+        labels, rows = whole.add(layer, now > 0, place)
+
+        # How old the plastic below is when this layer lands on it
+        on = (now > 0) & (under > 0) & (tops[moves["layer"][under]] > z - layers[layer][1] - 0.05)
+        old = under[on]
+        age, key = start[now[on]] - end[old], labels[on].astype(np.int64) * count + tool[old]
+        order = np.lexsort((age, key))
+        for k, first, n in zip(*np.unique(key[order], return_index=True, return_counts=True)):
+            rows[k // count].setdefault("age", {})[int(k % count)] = float(age[order[first + n // 2]])
+
+        # Travel over what is already printed
+        go = ids[(moves["e"][ids] == 0) & (shift[ids] > 1)]
+        steps = np.maximum(2, (shift[go] / 0.3).astype(int))
+        which = np.repeat(np.arange(len(go)), steps)
+        f = (np.arange(len(which)) - np.repeat(np.cumsum(steps) - steps, steps)) / (steps[which] - 1)
+        x, y, high = (moves[k + "0"][go][which] * (1 - f) + moves[k + "1"][go][which] * f for k in "xyz")
+        inside, at = (x > x0) & (x < x0 + w * PX) & (y > y0) & (y < y0 + h * PX), pixel(x, y)
+        fresh = inside & (now[at] > 0) & (now[at] < go[which])
+        solid = fresh | (inside & (under[at] > 0))
+        gap = np.where(solid, high - np.where(fresh, z, tops[moves["layer"][under[at]]]), np.inf)
+        low = gap < LOW
+        edge = low & ~np.r_[False, low[:-1]] & (f > 0)
+        for k, move in enumerate(go):
+            s = slice(*np.searchsorted(which, (k, k + 1)))
+            travel.append((layer, int(tool[move]), bool(moves["changing"][move]), float(gap[s].min()), bool(edge[s].any())))
+            seen = labels[at][s] * fresh[s]
+            for c in set(seen.tolist()) - {0, int(seen[0]), int(seen[-1])}:
+                rows[c]["passes"] = rows[c].get("passes", 0) + 1
+
+        for t in np.unique(tool[lay]).tolist():
+            labels, rows = own[t].add(layer, (now > 0) & (tool[now] == t), place)
+            mine, pulls = lay[tool[lay] == t], pull[tool[pull] == t]
+            middle = pixel((moves["x0"] + moves["x1"])[mine] / 2, (moves["y0"] + moves["y1"])[mine] / 2)
+            mm = np.bincount(labels[middle], moves["n"][mine], len(rows))
+            backs = np.bincount(labels[pixel(moves["x0"][pulls], moves["y0"][pulls])], minlength=len(rows))
+            for c in range(1, len(rows)):
+                rows[c] |= {"mm": float(mm[c]), "retractions": int(backs[c])}
+        under = np.where(now > 0, now, under)
+    return whole.all, [o.all for o in own], travel
+
+
+# ---- Report
+
+
+def spans(numbers, gap=1):
+    """Return layer numbers as ranges, joined over steps of up to `gap`."""
+    out = []
+    for n in sorted(set(numbers)):
+        if out and n - out[-1][1] <= gap:
+            out[-1][1] = n
+        else:
+            out.append([n, n])
+    return ", ".join(f"L{a}" if a == b else f"L{a}-{b}" for a, b in out)
+
+
+def clock(config, moves, events, slot):
+    """Add each move's start and end, s, and mark the moves of filament changes."""
+    first = lambda key, default: values(config, key, 1, default)[0]
+    cost = durations(moves, first("machine_max_jerk_x", 9), first("machine_max_speed_z", 20))
+    swap = {True: first("machine_load_filament_time", 0) + first("machine_unload_filament_time", 0),
+            False: first("machine_switch_extruder_time", 0)}
+    wait, part = np.zeros(len(cost) + 1), np.nonzero(moves["part"])[0]
+    moves["changing"] = np.zeros(len(cost), bool)
+    for i, kind, value in events:
+        if kind == "tool":
+            wait[i] += swap[slot[value[0]] == slot[value[1]]]
+            k = int(np.searchsorted(part, i))
+            moves["changing"][part[k - 1] + 1 if k else 0:part[k] if k < len(part) else None] = True
+        elif kind == "wait":
+            wait[i] += value
+    moves["end"] = np.cumsum(cost + wait[:-1])
+    moves["start"] = moves["end"] - cost
+
+
+def analyze(text, shown):
+    """Return the facts of one plate, and the report as lines."""
+    config, layers, moves, events = parse(text)
+    types = config.get("filament_type", "PLA").split(";")
+    count, last = len(types), len(layers) - 1
+    slot = [int(v) for v in values(config, "filament_map", count, 1)]
+    clock(config, moves, events, slot)
+    change = changes(config, moves, events, count)
+    whole, own, travel = walk(layers, moves, count)
+    part, start, end = np.nonzero(moves["part"])[0], moves["start"], moves["end"]
+    used = np.unique(moves["tool"][part]).tolist()
+    name = [f"F{k + 1} {t}" for k, t in enumerate(types)]
+    limit = {k: values(config, k, count, 0) for k in ("filament_prime_volume", "nozzle_temperature_range_low", "slow_down_layer_time")}
+    said = re.search(r"model printing time: ([^;\n]+)", text)
+    began = [int(part[np.searchsorted(moves["layer"][part], k)]) for k in range(1, last + 1)]
+    ended = [int(part[np.searchsorted(moves["layer"][part], k, "right") - 1]) for k in range(1, last + 1)]
+    seconds = end[ended] - start[began]
+    out = [f"{last} layers, {(end[-1] - start[moves['layer'] > 0][0]) / 3600:.2f} h by this script's clock; "
+           f"the slicer says {said[1].strip() if said else 'nothing'}"]
+
+    def show(items):
+        out.extend(f"    {s}" for s in items[:shown])
+        if len(items) > shown:
+            out.append(f"    and {len(items) - shown} more, all in --json")
+
+    out.append("\nHOTEND CHANGES" + ("" if change else ": none"))
+    for t, same in [(t, same) for t in used for same in (False, True)]:
+        rows = [r for r in change if r["to"] == t + 1 and r["same_hotend"] == same]
+        if not rows:
+            continue
+        put = lambda key, f=min, of=rows: f"{f(r[key] for r in of):.1f}, median {np.median([r[key] for r in of]):.1f}"
+        which = lambda test, of=rows: f"{sum(map(test, of))} {spans([r['layer'] for r in of if test(r)])}".strip()
+        out.append(f"  to {name[t]}: {len(rows)}" + (" on the hotend that the last filament used" if same else ""))
+        if hot := [r for r in rows if "lead_s" in r]:
+            floor = limit["nozzle_temperature_range_low"][t]
+            out += [f"    preheat to {'/'.join(sorted({str(r['preheat_c']) for r in hot}))} C, starting at least {put('lead_s', of=hot)}, at "
+                    f"most {max(r['lead_s'] for r in hot):.1f} s before the change",
+                    f"    at the first priming line, by hotend_heating_rate: least {put('reached_c', of=hot)} C; under "
+                    f"nozzle_temperature_range_low {floor:g}: {which(lambda r: r['reached_c'] < floor, hot)}"]
+        prime, far = limit["filament_prime_volume"][t], FAR * np.median([r["trip_mm"] for r in rows])
+        out += [f"    primed on the tower: least {put('primed_mm3')} mm3; under filament_prime_volume {prime:g}: "
+                f"{which(lambda r: r['primed_mm3'] < prime)}",
+                f"    tower to part: most {put('trip_mm', max)} mm; most {put('trip_s', max)} s; over {FAR:g} x the median "
+                f"(judgment): {which(lambda r: r['trip_mm'] > far)}"]
+
+    out += ["\nCOOLING: age of the plastic below when the next layer lands on it, the median over each island",
+            "  shortest layers, first line to last: " + ", ".join(f"L{k + 1} {seconds[k]:.1f} s" for k in sorted(np.argsort(seconds)[:5]))]
+    cooling = []
+    for t in used:
+        runs, least = [], limit["slow_down_layer_time"][t]
+        for chain in whole:
+            k0 = -9
+            for k, r in chain["rows"].items():
+                if (age := r.get("age", {}).get(t, least)) < least:
+                    if k - k0 > 3:
+                        runs.append({"filament": t + 1, "at": r["at"], "mm2": r["mm2"], "ages": {}})
+                    runs[-1]["ages"][k], k0 = age, k
+        runs.sort(key=lambda r: sum(r["ages"].values()) - least * len(r["ages"]))
+        cooling += runs
+        out.append(f"  {name[t]} under slow_down_layer_time {least:g} s: {len(runs)} places")
+        show([f"{spans(r['ages'], 3)} from {r['at'][0]:.0f},{r['at'][1]:.0f}, {r['mm2']:.1f} mm2: {len(r['ages'])} layers, median "
+              f"{np.median(list(r['ages'].values())):.1f} s, least {min(r['ages'].values()):.1f} at L{min(r['ages'], key=r['ages'].get)}"
+              for r in runs])
+
+    out.append(f"\nTRAVEL over 1 mm; low is under {LOW:g} mm above plastic (judgment)")
+    for t in used:
+        mine = [m for m in travel if m[1] == t and not m[2]]
+        met = [m[0] for m in mine if m[4]]
+        out.append(f"  {name[t]}: {len(mine)} moves, {sum(m[3] < LOW for m in mine)} low; low and coming onto plastic "
+                   f"from outside it: {len(met)} {spans(met)}".rstrip())
+    if over := [m for m in travel if m[2] and m[3] < math.inf]:
+        low = [m[0] for m in over if m[3] < LOW]
+        out.append(f"  at filament changes: {len(over)} moves over the piece, the lowest {min(m[3] for m in over):.2f} mm above it; "
+                   f"low: {len(low)} {spans(low)}".rstrip())
+    main, lone = max(whole, key=lambda c: c["size"]), []
+    for c in whole:
+        a, b, rows = min(c["rows"]), max(c["rows"]), list(c["rows"].values())
+        if c is not main and b - a + 1 >= ALONE:
+            lone.append({"first": a, "last": b, "joins": c["joins"], "at": rows[0]["at"], "mm2": min(r["mm2"] for r in rows),
+                         "minutes": float(end[ended[b - 1]] - start[began[a - 1]]) / 60, "passes": sum(r.get("passes", 0) for r in rows)})
+    lone.sort(key=lambda c: c["first"] - c["last"])
+    out.append(f"  islands beside the largest that stand alone for {ALONE} layers or more (judgment): {len(lone)}")
+    show([f"L{c['first']}-{c['last']} from {c['at'][0]:.0f},{c['at'][1]:.0f}, z {layers[c['first']][0]:.1f}-{layers[c['last']][0]:.1f}, "
+          f"at least {c['mm2']:.1f} mm2: {c['minutes']:.0f} min, {c['passes']} moves pass over it, "
+          + (f"joins at L{c['joins']}" if c["joins"] else "ends") for c in lone])
+
+    out.append("\nSMALL FEATURES")
+    drives = config.get("extruder_type", "").split(",")
+    lines = np.bincount(moves["path"][part], moves["n"][part])
+    owner = np.zeros(len(lines), int)
+    owner[moves["path"][part]] = moves["tool"][part]
+    small = []
+    for t in used:
+        length, cells = lines[(owner == t) & (lines > 0)], [(k, r) for c in own[t] for k, r in c["rows"].items()]
+        backs = sum(r["retractions"] for _, r in cells)
+        out += [f"  {name[t]}, {drives[slot[t] - 1] if slot[t] <= len(drives) else '?'} hotend: {len(cells)} islands on "
+                f"{len({k for k, _ in cells})} layers, {sum(r['mm'] < SMALL for _, r in cells)} under {SMALL:g} mm of line (judgment)",
+                f"    {len(length)} lines, the shortest {length.min():.2f} mm, {(length < SHORT).sum()} under {SHORT:g} mm (judgment); "
+                f"{backs} retractions, {backs / length.sum() * 100:.1f} per 100 mm of line"]
+        found = []
+        for c in own[t]:
+            rows = list(c["rows"].values())
+            row = {"filament": t + 1, "first": min(c["rows"]), "last": max(c["rows"]), "at": rows[0]["at"]}
+            row |= {k: float(np.median([r[k] for r in rows])) for k in ("mm2", "mm", "retractions")}
+            if row["mm"] < 3 * SMALL:
+                found.append(row)
+        found.sort(key=lambda f: f["first"] - f["last"])
+        small += found
+        show([f"L{f['first']}-{f['last']} from {f['at'][0]:.0f},{f['at'][1]:.0f}: median {f['mm2']:.1f} mm2, {f['mm']:.0f} mm of line, "
+              f"{f['retractions']:g} retractions a layer" for f in found])
+    return {"layer_seconds": seconds.tolist(), "changes": change, "cooling": cooling, "alone": lone, "small": small}, out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("file", type=Path)
+    parser.add_argument("--json", action="store_true", help="print every row as JSON, in place of the report")
+    parser.add_argument("--rows", type=int, default=6, help="places to list under each heading (default: 6)")
+    args = parser.parse_args()
+    if not args.file.is_file():
+        sys.exit(f"FAIL: no file {args.file}")
+    results = {plate: analyze(text, args.rows) for plate, text in read_gcode(args.file).items()}
+    if not results:
+        sys.exit("FAIL: no sliced plate in this file")
+    if args.json:
+        print(json.dumps({plate: facts for plate, (facts, _) in results.items()}))
+    else:
+        print("\n\n".join(f"{args.file} {plate}: " + "\n".join(lines) for plate, (_, lines) in results.items()))
+
+
+if __name__ == "__main__":
+    main()

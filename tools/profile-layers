@@ -1,0 +1,45 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.15"
+# ///
+"""Lay out the layers Bambu Studio makes from a variable layer height profile, and tune one z value of
+the profile so the last layer ends at the object's height.
+
+Usage: tools/profile-layers "z0;h0;z1;h1;..." [object_height] [pair index to tune]
+The profile is the one tools/reslice takes. The layout follows Bambu Studio's Slicing.cpp,
+generate_object_layers, with the 0.4 mm nozzle's 0.08 mm least layer height. It printed the same
+layer counts and top heights as the slicer on 12 pots (2026-12-18).
+"""
+import sys
+
+if len(sys.argv) < 2:
+    sys.exit(__doc__)
+p = [float(x) for x in sys.argv[1].split(';')]
+H = float(sys.argv[2]) if len(sys.argv) > 2 else 120.0
+tune = int(sys.argv[3]) if len(sys.argv) > 3 else None
+MIN = 0.08
+
+
+def layers(p):
+    """Return the top z of each layer for profile p."""
+    z = p[1]; out = [z]; i = 0
+    while True:
+        sz = z + 0.5 * MIN
+        if sz >= H: break
+        while i + 2 < len(p) and sz >= p[i + 2]: i += 2
+        h = p[i + 1]
+        if i + 2 < len(p): h = p[i + 1] + (p[i + 3] - p[i + 1]) * (sz - p[i]) / (p[i + 2] - p[i])
+        if z + 0.5 * h >= H: break
+        z += h; out.append(z)
+    return out
+
+
+L = layers(p)
+print(f'layers {len(L)}, top {L[-1]:.4f}, last heights {[round(b - a, 3) for a, b in zip(L[-4:], L[-3:])]}')
+if tune is not None:
+    best = None; z0 = p[2 * tune]
+    for k in range(-400, 401):
+        q = list(p); q[2 * tune] = round(z0 + k * 0.005, 3); t = layers(q)[-1]
+        if abs(t - H) < 0.0015 and (best is None or abs(k) < abs(best[0])): best = (k, q, t, len(layers(q)))
+    if best: print('tuned:', ';'.join(f'{v:g}' for v in best[1]), f'top {best[2]:.4f}, layers {best[3]}')
+    else: print('no value within 2 mm lands the top on the object height')

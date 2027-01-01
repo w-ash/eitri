@@ -31,10 +31,14 @@ rather than one per turn.
   after editing a helper `.scad` file or the justfile, and before handing over a multi-model
   project.
 - `just slice <model> [set]`: check, then slice with the justfile's presets and the model's
-  `.slice.json`, writing `-print.3mf`, `-plate.png` and `-settings.json`. Every CLI option is in
-  `docs/reference/bambu-studio-cli.md`.
+  `.slice.json`. The print file is `out/<model>/<model>[-<set>].gcode.3mf`.
 - `tools/bambu-profile <machine|filament|process> "<name>"`: print a flattened Bambu Studio
   system profile.
+- `projects/<project>/slice.sh <model> [set]`: a project's whole slice sequence, for its models that
+  need more than `just slice`.
+- `just review <file>`: fail a sliced file on what can't print, and draw it. The `review-print` skill
+  must pass a print file before the user gets its path or it opens in Bambu Studio.
+- `just flow <file>`: report a sliced file's hotend changes, cooling, travel and small features.
 - `just manual`: give the X2D User Manual as text.
 
 ## Rules
@@ -47,6 +51,8 @@ rather than one per turn.
 - **Fits come from test prints.** A press fit, slot or clip starts as a short print of sizes a few
   tenths of a millimeter apart, and the size the user picks goes in the parameter set. A default
   clearance is never treated as measured.
+- **Design each test around the question it answers**, and match the final print in whatever affects
+  the answer.
 - **Check geometry by numbers and meaning by images.** `just check` measures only the bounding
   box. Clearances, walls, counts and positions come from the `.scad` parameters. Renders show
   orientation, missing features and floating pieces, so never hand over a model whose latest
@@ -55,17 +61,26 @@ rather than one per turn.
   larger design splits into models that join.
 - **The `.scad` file is the source.** Change a model there; `out/` holds build outputs, which git
   ignores.
+- **A print is ready when it will reliably look good, not just survive** (the user's rule). A flaw in its
+  looks is a failure to fix or to put to the user first, never a footnote.
+- **No overhang flatter than 45°** (the user's rule of thumb for that). Measure every underside of the mesh, scales and
+  other relief included, and show the user any flat span that both ends hold, with its length.
+- **Design the assembly, not only the parts.** Every screw and nut needs a straight, open way in that
+  fingers and the tool can reach and the eye can see, since a blind M2 nut slot was "a NIGHTMARE" to
+  fill. Prefer a bigger screw, a captive nut that drops in from the open side, or a snap or pin.
+- **Tell the user about every feature they didn't ask for.** Give its reason in the `.scad` comment and
+  the hand-over, and leave out one that has none, since checks only show that a feature prints, not
+  that it belongs.
+- **Keep Bambu's preset unless a source supports the change.** That means Bambu's or a maker's
+  documentation, a published test, or several owners who agree, named beside the setting. One post,
+  or a reviewer's estimate, isn't enough: an untested setting can cost the user a print.
 - **Find a failure's cause before calling it a limit of the tool.** Read the tool's log and the
   macOS crash report in `~/Library/Logs/DiagnosticReports`, and change one input at a time.
 - `lib/BOSL2` is a pinned submodule: read it for the API, don't edit it.
-- Units are millimeters.
 - Temporary files go in the session scratchpad, never the repo.
 
 ## Backlog
 
 `docs/backlog/` holds tooling work only: the recipes, the skill and the settings. A request from
-the user is enough to start or change a project. The backlog is one Markdown file per version
-series of checklist stories (Effort, What, Why, Dependencies, Status, Notes), indexed in
-`README.md`, with unscheduled ideas in `unscheduled.md`. The commit that flips a story to
-Completed adds its `CHANGELOG.md` entry under `[Unreleased]`. Don't add, move or promote stories
-unprompted.
+the user is enough to start or change a project. The commit that flips a story to Completed adds
+its `CHANGELOG.md` entry under `[Unreleased]`. Don't add, move or promote stories unprompted.

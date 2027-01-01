@@ -15,7 +15,7 @@ it in the `justfile`.
   release is too old.
 - **Bambu Studio** at `/Applications/BambuStudio.app`: `brew install --cask bambu-studio`.
 - **just** and **jq**: `brew install just jq`. `just manual` also needs pdftotext
-  (`brew install poppler`).
+  (`brew install poppler`), and `just review` needs **uv** (`brew install uv`).
 - **BOSL2**, a git submodule at `lib/BOSL2`: clone with `git clone --recurse-submodules`, or run
   `git submodule update --init`.
 - [Claude Code](https://code.claude.com), to design models with the `design-model` skill.
@@ -42,7 +42,9 @@ just projects=examples verify peg-fit
 - `just build`, `just check`, `just render`: one step each, with the same arguments.
 - `just check-all`: build and check every model and parameter set.
 - `just slice <model> [set]`: check, then slice with the justfile's presets and the model's
-  `.slice.json`, writing `out/<model>/<model>[-<set>]-print.3mf`.
+  `.slice.json`, writing the print file `out/<model>/<model>[-<set>].gcode.3mf`, which opens in
+  Bambu Studio ready to print.
+- `just review <file>`: fail a sliced file on what can't print, and draw it for the reviewer.
 - `tools/bambu-profile <machine|filament|process> "<name>"`: print a flattened Bambu Studio
   system profile.
 - `just manual`: give the X2D User Manual as text.
